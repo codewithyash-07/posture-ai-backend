@@ -23,9 +23,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------
 # Auto-download official MediaPipe Tasks models if missing
-# ---------------------------------------------------------
 POSE_MODEL_PATH = "pose_landmarker_lite.task"
 FACE_MODEL_PATH = "face_landmarker.task"
 
@@ -55,10 +53,9 @@ face_options = vision.FaceLandmarkerOptions(
 pose_landmarker = vision.PoseLandmarker.create_from_options(pose_options)
 face_landmarker = vision.FaceLandmarker.create_from_options(face_options)
 
-# In-memory user calibration state (0% disk/video storage)
+# In-memory user calibration & state (0% video/disk storage)
 calibration_store: Dict[str, Dict[str, float]] = {}
 
-# Landmark indices
 LEFT_EYE_IDX = [33, 160, 158, 133, 153, 144]
 RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
 
@@ -90,7 +87,6 @@ def compute_ear(landmarks, indices: List[int]) -> float:
 
 
 def compute_mar(landmarks) -> float:
-    # Inner lip landmarks: top=13, bottom=14, left=78, right=308
     vertical = euclidean(landmarks[13], landmarks[14])
     horizontal = euclidean(landmarks[78], landmarks[308])
     return vertical / horizontal if horizontal > 1e-6 else 0.0
@@ -107,7 +103,6 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict:
         return {"person_present": False}
 
     pose = pose_res.pose_landmarks[0]
-    # Pose landmarks: 7=left_ear, 8=right_ear, 11=left_shoulder, 12=right_shoulder
     ear_x = (pose[7].x + pose[8].x) / 2.0
     ear_y = (pose[7].y + pose[8].y) / 2.0
     sh_x = (pose[11].x + pose[12].x) / 2.0
@@ -129,15 +124,14 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict:
         ear_val = (left_ear + right_ear) / 2.0
         mar_val = compute_mar(face)
 
-        # Head yaw distraction check (nose=1, left_cheek=234, right_cheek=454)
         d_left = euclidean(face[1], face[234])
         d_right = max(euclidean(face[1], face[454]), 1e-5)
         yaw_ratio = d_left / d_right
 
-    skeleton_points = [
-        {"x": round(pose[i].x, 3), "y": round(pose[i].y, 3)}
-        for i in [0, 7, 8, 11, 12, 13, 14]
-    ]
+    skeleton_points = {
+        idx: {"x": round(pose[idx].x, 3), "y": round(pose[idx].y, 3)}
+        for idx in [0, 7, 8, 11, 12, 13, 14]
+    }
 
     return {
         "person_present": True,
@@ -152,7 +146,7 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict:
 
 @app.get("/")
 def health():
-    return {"status": "PostureAI Vision API Running", "storage": "0% RAM-only"}
+    return {"status": "PostureAI Vision API Running", "privacy": "0% video stored"}
 
 
 @app.post("/calibrate")
@@ -185,13 +179,19 @@ def calibrate(req: FrameRequest):
     }
 
 
+@app.post("/reset")
+def reset_session(req: FrameRequest):
+    calibration_store.pop(req.session_id, None)
+    return {"success": True}
+
+
 @app.post("/analyze")
 def analyze(req: FrameRequest):
     frame = decode_base64_image(req.image)
     if frame is None:
         return {"status": "error", "message": "Invalid frame"}
 
-    # Fast grayscale brightness check (Darkness / Covered Camera Detection)
+    # Darkness / Covered Camera Detection
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     brightness = float(np.mean(gray))
     if brightness < 35.0:
@@ -199,7 +199,6 @@ def analyze(req: FrameRequest):
             "status": "dark",
             "too_dark": True,
             "brightness": round(brightness, 1),
-            "alert_type": "darkness",
             "message": "Low light detected! Please turn on the lights or uncover your camera.",
         }
 
@@ -208,7 +207,6 @@ def analyze(req: FrameRequest):
         return {
             "status": "away",
             "person_present": False,
-            "alert_type": "away",
             "message": "User left the desk. Timer auto-paused.",
         }
 
