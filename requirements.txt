@@ -1,7 +1,6 @@
 fastapi
 uvicorn
 opencv-python-headless
-mediapipe==0.10.14
+mediapipe==0.10.32
 numpy
-protobuf==4.25.3
 pydantic
