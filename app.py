@@ -1,8 +1,5 @@
 import base64
 import math
-import os
-import tempfile
-import urllib.request
 from typing import Dict, List, Optional
 
 import cv2
@@ -10,13 +7,10 @@ import mediapipe as mp
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
 from pydantic import BaseModel
 
 app = FastAPI(title="PostureAI Cloud Vision API")
 
-# Fixed CORS for Netlify -> Render requests
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -25,41 +19,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-TMP_DIR = tempfile.gettempdir()
-POSE_MODEL_PATH = os.path.join(TMP_DIR, "pose_landmarker_lite.task")
-FACE_MODEL_PATH = os.path.join(TMP_DIR, "face_landmarker.task")
+mp_pose = mp.solutions.pose
+mp_face_mesh = mp.solutions.face_mesh
 
-POSE_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
-FACE_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-
-pose_landmarker = None
-face_landmarker = None
-
-
-def get_landmarkers():
-    global pose_landmarker, face_landmarker
-    if pose_landmarker is None:
-        if not os.path.exists(POSE_MODEL_PATH):
-            urllib.request.urlretrieve(POSE_URL, POSE_MODEL_PATH)
-        pose_opts = vision.PoseLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
-            running_mode=vision.RunningMode.IMAGE,
-            num_poses=1,
-        )
-        pose_landmarker = vision.PoseLandmarker.create_from_options(pose_opts)
-
-    if face_landmarker is None:
-        if not os.path.exists(FACE_MODEL_PATH):
-            urllib.request.urlretrieve(FACE_URL, FACE_MODEL_PATH)
-        face_opts = vision.FaceLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
-            running_mode=vision.RunningMode.IMAGE,
-            num_faces=1,
-        )
-        face_landmarker = vision.FaceLandmarker.create_from_options(face_opts)
-
-    return pose_landmarker, face_landmarker
-
+pose_detector = mp_pose.Pose(
+    static_image_mode=True,
+    model_complexity=0,
+    min_detection_confidence=0.5,
+)
+face_detector = mp_face_mesh.FaceMesh(
+    static_image_mode=True,
+    max_num_faces=1,
+    refine_landmarks=False,
+    min_detection_confidence=0.5,
+)
 
 calibration_store: Dict[str, Dict[str, float]] = {}
 
@@ -102,17 +75,14 @@ def compute_mar(landmarks) -> float:
 
 
 def extract_metrics(frame_bgr: np.ndarray) -> Dict:
-    pose_det, face_det = get_landmarkers()
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-
-    pose_res = pose_det.detect(mp_image)
-    face_res = face_det.detect(mp_image)
+    pose_res = pose_detector.process(rgb)
+    face_res = face_detector.process(rgb)
 
     if not pose_res.pose_landmarks:
         return {"person_present": False}
 
-    pose = pose_res.pose_landmarks[0]
+    pose = pose_res.pose_landmarks.landmark
     ear_x = (pose[7].x + pose[8].x) / 2.0
     ear_y = (pose[7].y + pose[8].y) / 2.0
     sh_x = (pose[11].x + pose[12].x) / 2.0
@@ -127,8 +97,8 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict:
     mar_val = 0.10
     yaw_ratio = 1.0
 
-    if face_res.face_landmarks:
-        face = face_res.face_landmarks[0]
+    if face_res.multi_face_landmarks:
+        face = face_res.multi_face_landmarks[0].landmark
         left_ear = compute_ear(face, LEFT_EYE_IDX)
         right_ear = compute_ear(face, RIGHT_EYE_IDX)
         ear_val = (left_ear + right_ear) / 2.0
@@ -161,35 +131,31 @@ def health():
 
 @app.post("/calibrate")
 def calibrate(req: FrameRequest):
-    try:
-        frame = decode_base64_image(req.image)
-        if frame is None:
-            return {"success": False, "message": "Invalid camera frame"}
+    frame = decode_base64_image(req.image)
+    if frame is None:
+        return {"success": False, "message": "Invalid camera frame"}
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        brightness = float(np.mean(gray))
-        if brightness < 35.0:
-            return {
-                "success": False,
-                "too_dark": True,
-                "message": "Room is too dark to calibrate. Please turn on the lights.",
-            }
-
-        metrics = extract_metrics(frame)
-        if not metrics.get("person_present"):
-            return {"success": False, "message": "No person detected in frame."}
-
-        calibration_store[req.session_id] = {
-            "base_angle": metrics["neck_angle"],
-            "base_width": metrics["shoulder_width"],
-        }
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if float(np.mean(gray)) < 35.0:
         return {
-            "success": True,
-            "baseline": calibration_store[req.session_id],
-            "message": "Posture baseline calibrated!",
+            "success": False,
+            "too_dark": True,
+            "message": "Room is too dark to calibrate. Please turn on the lights.",
         }
-    except Exception as e:
-        return {"success": False, "message": f"Server error: {str(e)}"}
+
+    metrics = extract_metrics(frame)
+    if not metrics.get("person_present"):
+        return {"success": False, "message": "No person detected in frame."}
+
+    calibration_store[req.session_id] = {
+        "base_angle": metrics["neck_angle"],
+        "base_width": metrics["shoulder_width"],
+    }
+    return {
+        "success": True,
+        "baseline": calibration_store[req.session_id],
+        "message": "Posture baseline calibrated!",
+    }
 
 
 @app.post("/reset")
@@ -200,61 +166,58 @@ def reset_session(req: FrameRequest):
 
 @app.post("/analyze")
 def analyze(req: FrameRequest):
-    try:
-        frame = decode_base64_image(req.image)
-        if frame is None:
-            return {"status": "error", "message": "Invalid frame"}
+    frame = decode_base64_image(req.image)
+    if frame is None:
+        return {"status": "error", "message": "Invalid frame"}
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        brightness = float(np.mean(gray))
-        if brightness < 35.0:
-            return {
-                "status": "dark",
-                "too_dark": True,
-                "brightness": round(brightness, 1),
-                "message": "Low light detected! Please turn on the lights or uncover your camera.",
-            }
-
-        metrics = extract_metrics(frame)
-        if not metrics.get("person_present"):
-            return {
-                "status": "away",
-                "person_present": False,
-                "message": "User left the desk. Timer auto-paused.",
-            }
-
-        base = calibration_store.get(
-            req.session_id,
-            {"base_angle": metrics["neck_angle"], "base_width": metrics["shoulder_width"]},
-        )
-        calibration_store.setdefault(req.session_id, base)
-
-        angle_diff = metrics["neck_angle"] - base["base_angle"]
-        is_slouching = angle_diff > 12.0 or metrics["neck_angle"] > 26.0
-        is_too_close = metrics["shoulder_width"] > (base["base_width"] * 1.25)
-        is_drowsy = metrics["ear"] < 0.21
-        is_yawning = metrics["mar"] > 0.52
-        is_distracted = metrics["yaw_ratio"] < 0.45 or metrics["yaw_ratio"] > 2.2
-
-        alerts = []
-        if is_slouching:
-            alerts.append("slouch")
-        if is_too_close:
-            alerts.append("proximity")
-        if is_drowsy:
-            alerts.append("drowsy")
-        if is_yawning:
-            alerts.append("yawn")
-        if is_distracted:
-            alerts.append("distracted")
-
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    brightness = float(np.mean(gray))
+    if brightness < 35.0:
         return {
-            "status": "ok",
-            "too_dark": False,
-            "person_present": True,
+            "status": "dark",
+            "too_dark": True,
             "brightness": round(brightness, 1),
-            "metrics": metrics,
-            "alerts": alerts,
+            "message": "Low light detected! Please turn on the lights or uncover your camera.",
         }
-    except Exception as e:
-        return {"status": "error", "message": f"Backend error: {str(e)}"}
+
+    metrics = extract_metrics(frame)
+    if not metrics.get("person_present"):
+        return {
+            "status": "away",
+            "person_present": False,
+            "message": "User left the desk. Timer auto-paused.",
+        }
+
+    base = calibration_store.get(
+        req.session_id,
+        {"base_angle": metrics["neck_angle"], "base_width": metrics["shoulder_width"]},
+    )
+    calibration_store.setdefault(req.session_id, base)
+
+    angle_diff = metrics["neck_angle"] - base["base_angle"]
+    is_slouching = angle_diff > 12.0 or metrics["neck_angle"] > 26.0
+    is_too_close = metrics["shoulder_width"] > (base["base_width"] * 1.25)
+    is_drowsy = metrics["ear"] < 0.21
+    is_yawning = metrics["mar"] > 0.52
+    is_distracted = metrics["yaw_ratio"] < 0.45 or metrics["yaw_ratio"] > 2.2
+
+    alerts = []
+    if is_slouching:
+        alerts.append("slouch")
+    if is_too_close:
+        alerts.append("proximity")
+    if is_drowsy:
+        alerts.append("drowsy")
+    if is_yawning:
+        alerts.append("yawn")
+    if is_distracted:
+        alerts.append("distracted")
+
+    return {
+        "status": "ok",
+        "too_dark": False,
+        "person_present": True,
+        "brightness": round(brightness, 1),
+        "metrics": metrics,
+        "alerts": alerts,
+    }
