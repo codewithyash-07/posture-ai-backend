@@ -14,7 +14,7 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
-app = FastAPI(title="PostureAI Backend", version="2.0.0")
+app = FastAPI(title="PostureAI Backend", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -24,9 +24,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# =========================================================
-# DOWNLOAD MEDIAPIPE MODELS AUTOMATICALLY IF MISSING
-# =========================================================
 MODEL_DIR = "/tmp/mediapipe_models"
 os.makedirs(MODEL_DIR, exist_ok=True)
 
@@ -42,45 +39,39 @@ FACE_MODEL_URL = (
     "face_landmarker/float16/1/face_landmarker.task"
 )
 
+if not os.path.exists(POSE_MODEL_PATH):
+    urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL_PATH)
+if not os.path.exists(FACE_MODEL_PATH):
+    urllib.request.urlretrieve(FACE_MODEL_URL, FACE_MODEL_PATH)
 
-def ensure_models():
-    if not os.path.exists(POSE_MODEL_PATH):
-        urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL_PATH)
-    if not os.path.exists(FACE_MODEL_PATH):
-        urllib.request.urlretrieve(FACE_MODEL_URL, FACE_MODEL_PATH)
-
-
-ensure_models()
-
-pose_options = vision.PoseLandmarkerOptions(
-    base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
-    running_mode=vision.RunningMode.IMAGE,
-    num_poses=1,
-    min_pose_detection_confidence=0.45,
-    min_pose_presence_confidence=0.45,
+pose_landmarker = vision.PoseLandmarker.create_from_options(
+    vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
+        running_mode=vision.RunningMode.IMAGE,
+        num_poses=1,
+        min_pose_detection_confidence=0.4,
+        min_pose_presence_confidence=0.4,
+    )
 )
-pose_landmarker = vision.PoseLandmarker.create_from_options(pose_options)
 
-face_options = vision.FaceLandmarkerOptions(
-    base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
-    running_mode=vision.RunningMode.IMAGE,
-    num_faces=1,
-    min_face_detection_confidence=0.45,
-    min_face_presence_confidence=0.45,
+face_landmarker = vision.FaceLandmarker.create_from_options(
+    vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
+        running_mode=vision.RunningMode.IMAGE,
+        num_faces=1,
+        min_face_detection_confidence=0.4,
+        min_face_presence_confidence=0.4,
+    )
 )
-face_landmarker = vision.FaceLandmarker.create_from_options(face_options)
 
-# =========================================================
-# SESSION BASELINES & SENSITIVE THRESHOLDS
-# =========================================================
 sessions: Dict[str, Dict[str, Any]] = {}
 
-SLOUCH_DELTA_DEG = 7.0      # Sensitive: triggers if neck bends > 7 deg past baseline
-DEFAULT_NECK_ANGLE = 18.0   # Fallback normal angle if user hasn't calibrated yet
-PROXIMITY_RATIO = 1.18      # Triggers if shoulders expand 18% closer to webcam
-EAR_THRESHOLD = 0.24        # Sensitive: triggers when eyes close or droop
-MAR_THRESHOLD = 0.58        # Triggers on yawning
-DISTRACTION_RATIO = 0.34    # Triggers when head turns significantly left/right
+SLOUCH_DELTA_DEG = 6.5      # High sensitivity to neck/back bend
+DEFAULT_NECK_ANGLE = 16.0
+DEFAULT_EAR = 0.29
+PROXIMITY_RATIO = 1.16
+MAR_THRESHOLD = 0.56
+DISTRACTION_RATIO = 0.33
 
 
 class FrameRequest(BaseModel):
@@ -96,8 +87,7 @@ def decode_base64_image(data_url: str) -> Optional[np.ndarray]:
     try:
         img_bytes = base64.b64decode(data_url)
         np_arr = np.frombuffer(img_bytes, np.uint8)
-        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        return frame
+        return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
     except Exception:
         return None
 
@@ -107,13 +97,11 @@ def dist(p1, p2) -> float:
 
 
 def compute_ear(face_lms) -> float:
-    # Left eye landmarks (MediaPipe 468 mesh)
     l_v1 = dist(face_lms[160], face_lms[144])
     l_v2 = dist(face_lms[158], face_lms[153])
     l_h = dist(face_lms[33], face_lms[133]) + 1e-6
     left_ear = (l_v1 + l_v2) / (2.0 * l_h)
 
-    # Right eye landmarks
     r_v1 = dist(face_lms[385], face_lms[380])
     r_v2 = dist(face_lms[387], face_lms[373])
     r_h = dist(face_lms[362], face_lms[263]) + 1e-6
@@ -140,17 +128,13 @@ def compute_posture_metrics(pose_lms):
     mid_ear_x = (l_ear.x + r_ear.x) / 2.0
     mid_ear_y = (l_ear.y + r_ear.y) / 2.0
 
-    # Neck forward / downward tilt angle relative to vertical torso axis
     dx = abs(mid_ear_x - mid_sh_x)
     dy = abs(mid_sh_y - mid_ear_y) + 1e-6
     forward_angle = math.degrees(math.atan2(dx, dy))
 
-    # Also track nose-to-shoulder vertical drop ratio (catches head bending down toward desk)
     shoulder_width = dist(l_sh, r_sh) + 1e-6
     nose_drop_ratio = (nose.y - mid_sh_y) / shoulder_width
-
-    # Combined effective neck bend angle
-    effective_angle = round(forward_angle + max(0.0, (nose_drop_ratio + 0.55) * 45.0), 1)
+    effective_angle = round(forward_angle + max(0.0, (nose_drop_ratio + 0.58) * 50.0), 1)
 
     skeleton = {
         "0": {"x": round(nose.x, 4), "y": round(nose.y, 4)},
@@ -159,13 +143,12 @@ def compute_posture_metrics(pose_lms):
         "11": {"x": round(l_sh.x, 4), "y": round(l_sh.y, 4)},
         "12": {"x": round(r_sh.x, 4), "y": round(r_sh.y, 4)},
     }
-
     return effective_angle, round(shoulder_width, 4), skeleton
 
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Docker Backend", "scan_mode": "10s_sensitive"}
+    return {"status": "ok", "service": "PostureAI High-Sensitivity Backend"}
 
 
 @app.post("/calibrate")
@@ -177,23 +160,27 @@ def calibrate(req: FrameRequest):
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
     pose_res = pose_landmarker.detect(mp_image)
+    face_res = face_landmarker.detect(mp_image)
 
     if not pose_res.pose_landmarks:
         return {
             "success": False,
-            "message": "No person detected. Keep your head and shoulders clearly visible in frame.",
+            "message": "Head and shoulders not clearly visible. Sit straight in front of camera.",
         }
 
     neck_angle, sh_width, _ = compute_posture_metrics(pose_res.pose_landmarks[0])
+    base_ear = compute_ear(face_res.face_landmarks[0]) if face_res.face_landmarks else DEFAULT_EAR
+
     sessions[req.session_id] = {
         "neck_angle": neck_angle,
         "shoulder_width": sh_width,
+        "base_ear": max(0.24, base_ear),
     }
 
     return {
         "success": True,
         "baseline": sessions[req.session_id],
-        "message": "Baseline posture saved successfully.",
+        "message": "Posture and eye baseline saved.",
     }
 
 
@@ -224,14 +211,14 @@ def analyze(req: FrameRequest):
     baseline = sessions.get(req.session_id)
     base_angle = baseline["neck_angle"] if baseline else DEFAULT_NECK_ANGLE
     base_sh_width = baseline["shoulder_width"] if baseline else None
+    base_ear = baseline["base_ear"] if baseline else DEFAULT_EAR
 
     alerts: List[str] = []
     neck_angle = base_angle
     skeleton = {}
-    ear = 0.30
+    ear = base_ear
     mar = 0.15
 
-    # 1. Posture & Slouch Check
     if pose_res.pose_landmarks:
         neck_angle, sh_width, skeleton = compute_posture_metrics(pose_res.pose_landmarks[0])
         if (neck_angle - base_angle) > SLOUCH_DELTA_DEG:
@@ -239,18 +226,18 @@ def analyze(req: FrameRequest):
         if base_sh_width and (sh_width / base_sh_width) > PROXIMITY_RATIO:
             alerts.append("proximity")
 
-    # 2. Eye Drowsiness, Yawn & Head Distraction Check
     if face_res.face_landmarks:
         flms = face_res.face_landmarks[0]
         ear = compute_ear(flms)
         mar = compute_mar(flms)
 
-        if ear < EAR_THRESHOLD:
+        # Dynamic personal eye closure threshold (triggers if EAR drops 20% below normal OR < 0.23)
+        ear_cutoff = max(0.23, round(base_ear * 0.80, 3))
+        if ear < ear_cutoff:
             alerts.append("drowsy")
         if mar > MAR_THRESHOLD:
             alerts.append("yawn")
 
-        # Horizontal head turn check (nose position relative to outer eye corners)
         left_edge = flms[234].x
         right_edge = flms[454].x
         face_span = abs(right_edge - left_edge) + 1e-6
