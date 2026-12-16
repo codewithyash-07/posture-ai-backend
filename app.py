@@ -1,155 +1,103 @@
 import base64
-import os
-import subprocess
-import threading
 import time
+from collections import deque
 import cv2
 import mediapipe as mp
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="AI Ergonomic Posture & Voice Study Coach")
+app = FastAPI(title="PostureAI Backend")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 mp_pose = mp.solutions.pose
 mp_face_mesh = mp.solutions.face_mesh
+
 pose = mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5)
-face_mesh = mp_face_mesh.FaceMesh(refine_landmarks=True, min_detection_confidence=0.5)
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5, min_tracking_confidence=0.5
+)
 
-LEFT_EYE = [362, 385, 387, 263, 373, 380]
-RIGHT_EYE = [33, 160, 158, 133, 153, 144]
-
+# State & Calibration
 state = {
-    "baseline_angle": 12.0,
-    "baseline_neck_len": 110.0,
-    "baseline_sh_width": 180.0,
+    "base_angle": 12.0,
+    "base_vert": 120.0,
+    "base_width": 160.0,
     "calibrated": False,
-    "last_neck_angle": 12.0,
-    "last_neck_len": 110.0,
-    "last_sh_width": 180.0,
-    "slouch_start": None,
-    "slouch_active": False,
-    "slouch_timestamps": [],
-    "drowsy_start": None,
-    "distract_start": None,
-    "total_frames": 0,
-    "good_frames": 0,
+    "slouch_times": deque(),
+    "yawn_times": deque(),
     "total_slouches": 0,
     "total_drowsy": 0,
+    "total_yawns": 0,
     "total_distracted": 0,
-    "drowsy_active": False,
-    "distract_active": False,
-    "last_os_popup": 0.0,
+    "in_slouch": False,
+    "in_yawn": False,
+    "drowsy_frames": 0,
+    "focus_score": 100.0,
 }
 
-class FramePayload(BaseModel):
+class FrameRequest(BaseModel):
     image: str
     silent_mode: bool = False
+    lang: str = "en"  # "en" or "ur"
 
-def trigger_windows_popup(title: str, message: str):
-    """Triggers a native Windows OS notification over all active apps without extra packages."""
-    now = time.time()
-    if now - state["last_os_popup"] < 5.0:
-        return
-    state["last_os_popup"] = now
+def dist(p1, p2):
+    return float(np.linalg.norm(np.array(p1) - np.array(p2)))
 
-    def _run_ps():
-        if os.name != "nt":
-            return
-        safe_title = title.replace('"', "'")
-        safe_msg = message.replace('"', "'")
-        ps_script = f"""
-        Add-Type -AssemblyName System.Windows.Forms
-        $notify = New-Object System.Windows.Forms.NotifyIcon
-        $notify.Icon = [System.Drawing.SystemIcons]::Warning
-        $notify.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Warning
-        $notify.BalloonTipTitle = "{safe_title}"
-        $notify.BalloonTipText = "{safe_msg}"
-        $notify.Visible = $true
-        $notify.ShowBalloonTip(4000)
-        Start-Sleep -Seconds 5
-        $notify.Dispose()
-        """
-        subprocess.Popen(
-            ["powershell", "-WindowStyle", "Hidden", "-Command", ps_script],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+def compute_ear(landmarks, indices, w, h):
+    pts = [(landmarks[i].x * w, landmarks[i].y * h) for i in indices]
+    v1 = dist(pts[1], pts[5])
+    v2 = dist(pts[2], pts[4])
+    horiz = dist(pts[0], pts[3])
+    return (v1 + v2) / (2.0 * horiz + 1e-6)
 
-    threading.Thread(target=_run_ps, daemon=True).start()
-
-def calculate_ear(landmarks, eye_indices, w, h):
-    pts = np.array([(landmarks[i].x * w, landmarks[i].y * h) for i in eye_indices])
-    v1 = np.linalg.norm(pts[1] - pts[5])
-    v2 = np.linalg.norm(pts[2] - pts[4])
-    horiz = np.linalg.norm(pts[0] - pts[3])
-    return float((v1 + v2) / (2.0 * horiz)) if horiz > 0 else 0.0
-
-def calculate_neck_angle(ear_pt, shoulder_pt):
-    dx = ear_pt[0] - shoulder_pt[0]
-    dy = shoulder_pt[1] - ear_pt[1]
-    return float(np.degrees(np.arctan2(abs(dx), abs(dy))))
-
-def check_head_distraction(landmarks):
-    nose_x = landmarks[1].x
-    left_x = landmarks[234].x
-    right_x = landmarks[454].x
-    face_width = abs(right_x - left_x)
-    if face_width < 0.01:
-        return False
-    nose_ratio = (nose_x - left_x) / face_width
-    return nose_ratio < 0.28 or nose_ratio > 0.72
+def compute_mar(landmarks, w, h):
+    # Inner lips: top(13), bottom(14), left(78), right(308)
+    top = (landmarks[13].x * w, landmarks[13].y * h)
+    bottom = (landmarks[14].x * w, landmarks[14].y * h)
+    left = (landmarks[78].x * w, landmarks[78].y * h)
+    right = (landmarks[308].x * w, landmarks[308].y * h)
+    return dist(top, bottom) / (dist(left, right) + 1e-6)
 
 @app.get("/")
-def health_check():
-    return {"status": "AI Posture & Voice Coach Backend Running"}
-
-@app.get("/dashboard")
-def serve_dashboard():
-    frontend_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "index.html"))
-    return FileResponse(frontend_path)
+def health():
+    return {"status": "PostureAI Backend Running with MAR Yawn & Posture Engine"}
 
 @app.post("/calibrate")
-def calibrate_posture():
-    state["baseline_angle"] = state["last_neck_angle"]
-    state["baseline_neck_len"] = max(state["last_neck_len"], 40.0)
-    state["baseline_sh_width"] = max(state["last_sh_width"], 60.0)
-    state["calibrated"] = True
-    return {"calibrated": True, "baseline_angle": round(state["baseline_angle"], 1)}
+def calibrate():
+    state["calibrated"] = False
+    return {"status": "recalibrating"}
 
 @app.post("/reset")
-def reset_session():
-    state["total_frames"] = 0
-    state["good_frames"] = 0
+def reset():
+    state["slouch_times"].clear()
+    state["yawn_times"].clear()
     state["total_slouches"] = 0
     state["total_drowsy"] = 0
+    state["total_yawns"] = 0
     state["total_distracted"] = 0
-    state["slouch_timestamps"] = []
-    state["slouch_start"] = None
-    state["drowsy_start"] = None
-    state["distract_start"] = None
-    state["slouch_active"] = False
-    state["drowsy_active"] = False
-    state["distract_active"] = False
-    return {"reset": True}
+    state["drowsy_frames"] = 0
+    state["focus_score"] = 100.0
+    return {"status": "reset_done"}
 
 @app.post("/analyze")
-def analyze_frame(payload: FramePayload):
-    encoded_data = payload.image.split(",")[1] if "," in payload.image else payload.image
-    img_bytes = base64.b64decode(encoded_data)
-    frame = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
-
-    if frame is None:
-        return {"error": "Invalid frame"}
+def analyze_frame(req: FrameRequest):
+    now = time.time()
+    try:
+        header, encoded = req.image.split(",", 1) if "," in req.image else ("", req.image)
+        img_bytes = base64.b64decode(encoded)
+        np_arr = np.frombuffer(img_bytes, np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return {"status": "INVALID FRAME", "alert_type": "none", "focus_score": round(state["focus_score"], 1)}
 
     h, w, _ = frame.shape
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -157,139 +105,158 @@ def analyze_frame(payload: FramePayload):
     pose_res = pose.process(rgb)
     face_res = face_mesh.process(rgb)
 
-    status = "GOOD POSTURE & FOCUSED"
-    alert_type = "none"
-    voice_msg = ""
-    popup_msg = ""
-    neck_angle = 0.0
-    avg_ear = 0.0
-    is_good = True
-    keypoints = {}
-    now = time.time()
+    if not pose_res.pose_landmarks:
+        return {
+            "status": "NO PERSON DETECTED (TIMER PAUSED)",
+            "person_present": False,
+            "alert_type": "none",
+            "neck_angle": 0.0,
+            "ear": 0.0,
+            "mar": 0.0,
+            "bends_1min": len(state["slouch_times"]),
+            "yawns_2min": len(state["yawn_times"]),
+            "total_slouches": state["total_slouches"],
+            "total_yawns": state["total_yawns"],
+            "total_drowsy": state["total_drowsy"],
+            "total_distracted": state["total_distracted"],
+            "focus_score": round(state["focus_score"], 1),
+            "keypoints": {},
+        }
 
-    state["slouch_timestamps"] = [t for t in state["slouch_timestamps"] if now - t <= 60.0]
+    lm = pose_res.pose_landmarks.landmark
+    l_sh = (lm[11].x * w, lm[11].y * h)
+    r_sh = (lm[12].x * w, lm[12].y * h)
+    l_ear = (lm[7].x * w, lm[7].y * h)
+    r_ear = (lm[8].x * w, lm[8].y * h)
 
-    # 1. Posture, Bending & Proximity Check
-    if pose_res.pose_landmarks:
-        lm = pose_res.pose_landmarks.landmark
-        l_ear = (int(lm[mp_pose.PoseLandmark.LEFT_EAR].x * w), int(lm[mp_pose.PoseLandmark.LEFT_EAR].y * h))
-        r_ear = (int(lm[mp_pose.PoseLandmark.RIGHT_EAR].x * w), int(lm[mp_pose.PoseLandmark.RIGHT_EAR].y * h))
-        l_sh = (int(lm[mp_pose.PoseLandmark.LEFT_SHOULDER].x * w), int(lm[mp_pose.PoseLandmark.LEFT_SHOULDER].y * h))
-        r_sh = (int(lm[mp_pose.PoseLandmark.RIGHT_SHOULDER].x * w), int(lm[mp_pose.PoseLandmark.RIGHT_SHOULDER].y * h))
+    mid_sh = ((l_sh[0] + r_sh[0]) / 2.0, (l_sh[1] + r_sh[1]) / 2.0)
+    mid_ear = ((l_ear[0] + r_ear[0]) / 2.0, (l_ear[1] + r_ear[1]) / 2.0)
 
-        mid_ear = [(l_ear[0] + r_ear[0]) // 2, (l_ear[1] + r_ear[1]) // 2]
-        mid_sh = [(l_sh[0] + r_sh[0]) // 2, (l_sh[1] + r_sh[1]) // 2]
-        keypoints = {"l_sh": list(l_sh), "r_sh": list(r_sh), "mid_sh": mid_sh, "mid_ear": mid_ear}
+    dx = abs(mid_ear[0] - mid_sh[0])
+    dy = max(1.0, mid_sh[1] - mid_ear[1])
+    neck_angle = float(np.degrees(np.arctan2(dx, dy)))
+    vert_dist = float(mid_sh[1] - mid_ear[1])
+    sh_width = dist(l_sh, r_sh)
 
-        neck_angle = calculate_neck_angle(mid_ear, mid_sh)
-        neck_len = abs(mid_sh[1] - mid_ear[1])
-        sh_width = abs(l_sh[0] - r_sh[0])
-        sh_tilt = abs(l_sh[1] - r_sh[1])
+    if not state["calibrated"]:
+        state["base_angle"] = neck_angle
+        state["base_vert"] = max(40.0, vert_dist)
+        state["base_width"] = max(60.0, sh_width)
+        state["calibrated"] = True
 
-        state["last_neck_angle"] = neck_angle
-        state["last_neck_len"] = neck_len
-        state["last_sh_width"] = sh_width
+    # Prune rolling windows (60s for bends, 120s for yawns)
+    while state["slouch_times"] and now - state["slouch_times"][0] > 60:
+        state["slouch_times"].popleft()
+    while state["yawn_times"] and now - state["yawn_times"][0] > 120:
+        state["yawn_times"].popleft()
 
-        is_bending = (
-            abs(neck_angle - state["baseline_angle"]) > 10.0
-            or (state["calibrated"] and neck_len < state["baseline_neck_len"] * 0.82)
-            or sh_tilt > 28
-        )
-        too_close = state["calibrated"] and (sh_width > state["baseline_sh_width"] * 1.25)
+    ear = 0.30
+    mar = 0.0
+    distracted = False
 
-        if is_bending:
-            if state["slouch_start"] is None:
-                state["slouch_start"] = now
-            elif now - state["slouch_start"] > 1.0:
-                if not state["slouch_active"]:
-                    state["slouch_active"] = True
-                    state["total_slouches"] += 1
-                    state["slouch_timestamps"].append(now)
-
-                bends_in_1min = len(state["slouch_timestamps"])
-                if bends_in_1min >= 2:
-                    status = f"WARNING: BENT {bends_in_1min}x IN 1 MIN! SIT STRAIGHT!"
-                    voice_msg = "Warning! You bent your posture twice in one minute. Please sit straight."
-                    popup_msg = f"Apka posture kharab hai! Aap 1 minute mein {bends_in_1min} baar bend ho chuki hain."
-                else:
-                    status = "ALERT: BENDING / SLOUCHING DETECTED!"
-                    voice_msg = "Please straighten your back."
-                    popup_msg = "Apka posture kharab hai! Please sit straight."
-                alert_type = "slouch"
-                is_good = False
-        else:
-            state["slouch_start"] = None
-            state["slouch_active"] = False
-
-        if too_close and alert_type == "none":
-            status = "ALERT: TOO CLOSE TO SCREEN!"
-            alert_type = "proximity"
-            voice_msg = "You are too close to the screen. Please move back."
-            popup_msg = "Screen ke bohat qareeb hain! Thora peeche ho kar baithein."
-            is_good = False
-
-    # 2. Drowsiness & Distraction Check
     if face_res.multi_face_landmarks:
         flm = face_res.multi_face_landmarks[0].landmark
-        avg_ear = (calculate_ear(flm, LEFT_EYE, w, h) + calculate_ear(flm, RIGHT_EYE, w, h)) / 2.0
+        left_ear = compute_ear(flm, [33, 160, 158, 133, 153, 144], w, h)
+        right_ear = compute_ear(flm, [362, 385, 387, 263, 373, 380], w, h)
+        ear = (left_ear + right_ear) / 2.0
+        mar = compute_mar(flm, w, h)
 
-        if avg_ear < 0.21:
-            if state["drowsy_start"] is None:
-                state["drowsy_start"] = now
-            elif now - state["drowsy_start"] > 1.5:
-                if not state["drowsy_active"]:
-                    state["drowsy_active"] = True
-                    state["total_drowsy"] += 1
-                status = "ALERT: DROWSINESS DETECTED!"
-                alert_type = "drowsy"
-                voice_msg = "Drowsiness detected. Please wake up or take a short break."
-                popup_msg = "Drowsiness Alert! Neend aa rahi hai, thora break lein."
-                is_good = False
-        else:
-            state["drowsy_start"] = None
-            state["drowsy_active"] = False
+        # Head yaw distraction check (nose 1 vs cheeks 234 & 454)
+        nose = (flm[1].x * w, flm[1].y * h)
+        l_cheek = (flm[234].x * w, flm[234].y * h)
+        r_cheek = (flm[454].x * w, flm[454].y * h)
+        ratio = dist(nose, l_cheek) / (dist(nose, r_cheek) + 1e-6)
+        if ratio < 0.42 or ratio > 2.35:
+            distracted = True
 
-        if check_head_distraction(flm):
-            if state["distract_start"] is None:
-                state["distract_start"] = now
-            elif now - state["distract_start"] > 2.5:
-                if not state["distract_active"]:
-                    state["distract_active"] = True
-                    state["total_distracted"] += 1
-                if alert_type == "none":
-                    status = "ALERT: DISTRACTED (LOOKING AWAY)!"
-                    alert_type = "distracted"
-                    voice_msg = "Stay focused on your screen."
-                    popup_msg = "Distraction Alert! Screen par focus rakhein."
-                is_good = False
-        else:
-            state["distract_start"] = None
-            state["distract_active"] = False
+    # Check conditions
+    is_slouching = (
+        (neck_angle - state["base_angle"] > 12.0)
+        or (vert_dist < state["base_vert"] * 0.78)
+        or (sh_width > state["base_width"] * 1.25)
+    )
+    is_yawning = mar > 0.52
 
-    if alert_type != "none" and payload.silent_mode:
-        trigger_windows_popup("AI Posture & Focus Alert", popup_msg)
+    if is_slouching and not state["in_slouch"]:
+        state["in_slouch"] = True
+        state["slouch_times"].append(now)
+        state["total_slouches"] += 1
+        state["focus_score"] = max(0.0, state["focus_score"] - 2.5)
+    elif not is_slouching:
+        state["in_slouch"] = False
 
-    if pose_res.pose_landmarks or face_res.multi_face_landmarks:
-        state["total_frames"] += 1
-        if is_good:
-            state["good_frames"] += 1
+    if is_yawning and not state["in_yawn"]:
+        state["in_yawn"] = True
+        state["yawn_times"].append(now)
+        state["total_yawns"] += 1
+        state["focus_score"] = max(0.0, state["focus_score"] - 1.5)
+    elif not is_yawning:
+        state["in_yawn"] = False
+
+    if ear < 0.21:
+        state["drowsy_frames"] += 1
     else:
-        status = "USER AWAY — SESSION PAUSED"
+        state["drowsy_frames"] = 0
 
-    focus_score = int((state["good_frames"] / state["total_frames"]) * 100) if state["total_frames"] > 0 else 100
+    alert_type = "none"
+    status = "GOOD POSTURE & FOCUSED"
+    voice_en = ""
+    voice_ur = ""
+
+    if state["drowsy_frames"] >= 5:
+        alert_type = "drowsy"
+        status = "DROWSINESS ALERT! WAKE UP"
+        state["total_drowsy"] += 1
+        state["focus_score"] = max(0.0, state["focus_score"] - 1.0)
+        voice_en = "Wake up! You look sleepy. Drink some water."
+        voice_ur = "Neend aa rahi hai! Please aankhein kholein aur thora paani pi lein."
+    elif is_yawning:
+        alert_type = "yawn"
+        status = f"YAWNING DETECTED (MAR: {mar:.2f})"
+        if len(state["yawn_times"]) >= 2:
+            voice_en = "You are yawning repeatedly. Take a 2-minute stretch break!"
+            voice_ur = "Aapko bar bar jamhai aa rahi hai, 2 minute ka stretch break le lein!"
+        else:
+            voice_en = "Feeling tired? Take a deep breath and sit tall."
+            voice_ur = "Thakan mehsoos ho rahi hai? Gehri saans lein aur seedhay baithein."
+    elif is_slouching:
+        alert_type = "posture"
+        if len(state["slouch_times"]) >= 2:
+            status = f"WARNING: {len(state['slouch_times'])} BENDS IN 1 MIN!"
+            voice_en = "Warning! You bent forward multiple times. Straighten your back."
+            voice_ur = "Warning! Aap ek minute mein kai baar jhuk chuke hain, kamar seedhi karein."
+        else:
+            status = "SLOUCHING / TOO CLOSE DETECTED!"
+            voice_en = "Posture alert! Sit straight and keep distance from the screen."
+            voice_ur = "Posture alert! Kamar seedhi karein aur screen se fasla rakhein."
+    elif distracted:
+        alert_type = "distracted"
+        status = "DISTRACTED! LOOK AT SCREEN"
+        state["total_distracted"] += 1
+        state["focus_score"] = max(0.0, state["focus_score"] - 0.5)
+        voice_en = "Stay focused! Please look back at your study screen."
+        voice_ur = "Focus karein! Screen ki taraf tawajjah dein."
 
     return {
         "status": status,
+        "person_present": True,
         "alert_type": alert_type,
-        "voice_msg": voice_msg,
-        "popup_msg": popup_msg,
+        "voice_msg": voice_ur if req.lang == "ur" else voice_en,
+        "popup_msg": voice_ur if req.lang == "ur" else voice_en,
         "neck_angle": round(neck_angle, 1),
-        "baseline_angle": round(state["baseline_angle"], 1),
-        "ear": round(avg_ear, 2),
-        "focus_score": focus_score,
-        "bends_1min": len(state["slouch_timestamps"]),
+        "ear": round(ear, 2),
+        "mar": round(mar, 2),
+        "bends_1min": len(state["slouch_times"]),
+        "yawns_2min": len(state["yawn_times"]),
         "total_slouches": state["total_slouches"],
+        "total_yawns": state["total_yawns"],
         "total_drowsy": state["total_drowsy"],
         "total_distracted": state["total_distracted"],
-        "keypoints": keypoints,
+        "focus_score": round(state["focus_score"], 1),
+        "keypoints": {
+            "l_sh": l_sh,
+            "r_sh": r_sh,
+            "mid_sh": mid_sh,
+            "mid_ear": mid_ear,
+        },
     }
