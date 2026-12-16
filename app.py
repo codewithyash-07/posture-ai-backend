@@ -1,258 +1,279 @@
-import base64
-import math
 import os
-import tempfile
+import math
+import base64
 import urllib.request
-from typing import Dict, List, Optional
+from typing import Dict, Any, Optional, List
 
 import cv2
-import mediapipe as mp
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
 from pydantic import BaseModel
 
-app = FastAPI(title="PostureAI Cloud Vision API")
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+app = FastAPI(title="PostureAI Backend", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-TMP_DIR = tempfile.gettempdir()
-POSE_MODEL_PATH = os.path.join(TMP_DIR, "pose_landmarker_lite.task")
-FACE_MODEL_PATH = os.path.join(TMP_DIR, "face_landmarker.task")
+# =========================================================
+# DOWNLOAD MEDIAPIPE MODELS AUTOMATICALLY IF MISSING
+# =========================================================
+MODEL_DIR = "/tmp/mediapipe_models"
+os.makedirs(MODEL_DIR, exist_ok=True)
 
-POSE_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
-FACE_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+POSE_MODEL_PATH = os.path.join(MODEL_DIR, "pose_landmarker_lite.task")
+FACE_MODEL_PATH = os.path.join(MODEL_DIR, "face_landmarker.task")
 
-pose_landmarker = None
-face_landmarker = None
-
-
-def get_landmarkers():
-    global pose_landmarker, face_landmarker
-    if pose_landmarker is None:
-        if not os.path.exists(POSE_MODEL_PATH):
-            urllib.request.urlretrieve(POSE_URL, POSE_MODEL_PATH)
-        pose_opts = vision.PoseLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
-            running_mode=vision.RunningMode.IMAGE,
-            num_poses=1,
-        )
-        pose_landmarker = vision.PoseLandmarker.create_from_options(pose_opts)
-
-    if face_landmarker is None:
-        if not os.path.exists(FACE_MODEL_PATH):
-            urllib.request.urlretrieve(FACE_URL, FACE_MODEL_PATH)
-        face_opts = vision.FaceLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
-            running_mode=vision.RunningMode.IMAGE,
-            num_faces=1,
-        )
-        face_landmarker = vision.FaceLandmarker.create_from_options(face_opts)
-
-    return pose_landmarker, face_landmarker
+POSE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+)
+FACE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
+)
 
 
-calibration_store: Dict[str, Dict[str, float]] = {}
+def ensure_models():
+    if not os.path.exists(POSE_MODEL_PATH):
+        urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL_PATH)
+    if not os.path.exists(FACE_MODEL_PATH):
+        urllib.request.urlretrieve(FACE_MODEL_URL, FACE_MODEL_PATH)
 
-LEFT_EYE_IDX = [33, 160, 158, 133, 153, 144]
-RIGHT_EYE_IDX = [362, 385, 387, 263, 373, 380]
+
+ensure_models()
+
+pose_options = vision.PoseLandmarkerOptions(
+    base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
+    running_mode=vision.RunningMode.IMAGE,
+    num_poses=1,
+    min_pose_detection_confidence=0.45,
+    min_pose_presence_confidence=0.45,
+)
+pose_landmarker = vision.PoseLandmarker.create_from_options(pose_options)
+
+face_options = vision.FaceLandmarkerOptions(
+    base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
+    running_mode=vision.RunningMode.IMAGE,
+    num_faces=1,
+    min_face_detection_confidence=0.45,
+    min_face_presence_confidence=0.45,
+)
+face_landmarker = vision.FaceLandmarker.create_from_options(face_options)
+
+# =========================================================
+# SESSION BASELINES & SENSITIVE THRESHOLDS
+# =========================================================
+sessions: Dict[str, Dict[str, Any]] = {}
+
+SLOUCH_DELTA_DEG = 7.0      # Sensitive: triggers if neck bends > 7 deg past baseline
+DEFAULT_NECK_ANGLE = 18.0   # Fallback normal angle if user hasn't calibrated yet
+PROXIMITY_RATIO = 1.18      # Triggers if shoulders expand 18% closer to webcam
+EAR_THRESHOLD = 0.24        # Sensitive: triggers when eyes close or droop
+MAR_THRESHOLD = 0.58        # Triggers on yawning
+DISTRACTION_RATIO = 0.34    # Triggers when head turns significantly left/right
 
 
 class FrameRequest(BaseModel):
-    image: str = ""
-    session_id: str = "default"
+    image: str
+    session_id: Optional[str] = "default"
 
 
 def decode_base64_image(data_url: str) -> Optional[np.ndarray]:
     if not data_url:
         return None
+    if "," in data_url:
+        data_url = data_url.split(",", 1)[1]
     try:
-        encoded = data_url.split(",")[-1]
-        img_bytes = base64.b64decode(encoded)
+        img_bytes = base64.b64decode(data_url)
         np_arr = np.frombuffer(img_bytes, np.uint8)
-        return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        return frame
     except Exception:
         return None
 
 
-def euclidean(p1, p2) -> float:
+def dist(p1, p2) -> float:
     return math.hypot(p1.x - p2.x, p1.y - p2.y)
 
 
-def compute_ear(landmarks, indices: List[int]) -> float:
-    p1, p2, p3, p4, p5, p6 = [landmarks[i] for i in indices]
-    vertical = euclidean(p2, p6) + euclidean(p3, p5)
-    horizontal = 2.0 * euclidean(p1, p4)
-    return vertical / horizontal if horizontal > 1e-6 else 0.3
+def compute_ear(face_lms) -> float:
+    # Left eye landmarks (MediaPipe 468 mesh)
+    l_v1 = dist(face_lms[160], face_lms[144])
+    l_v2 = dist(face_lms[158], face_lms[153])
+    l_h = dist(face_lms[33], face_lms[133]) + 1e-6
+    left_ear = (l_v1 + l_v2) / (2.0 * l_h)
+
+    # Right eye landmarks
+    r_v1 = dist(face_lms[385], face_lms[380])
+    r_v2 = dist(face_lms[387], face_lms[373])
+    r_h = dist(face_lms[362], face_lms[263]) + 1e-6
+    right_ear = (r_v1 + r_v2) / (2.0 * r_h)
+
+    return round((left_ear + right_ear) / 2.0, 3)
 
 
-def compute_mar(landmarks) -> float:
-    vertical = euclidean(landmarks[13], landmarks[14])
-    horizontal = euclidean(landmarks[78], landmarks[308])
-    return vertical / horizontal if horizontal > 1e-6 else 0.0
+def compute_mar(face_lms) -> float:
+    v = dist(face_lms[13], face_lms[14])
+    h = dist(face_lms[78], face_lms[308]) + 1e-6
+    return round(v / h, 3)
 
 
-def extract_metrics(frame_bgr: np.ndarray) -> Dict:
-    pose_det, face_det = get_landmarkers()
-    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+def compute_posture_metrics(pose_lms):
+    nose = pose_lms[0]
+    l_ear = pose_lms[7]
+    r_ear = pose_lms[8]
+    l_sh = pose_lms[11]
+    r_sh = pose_lms[12]
 
-    pose_res = pose_det.detect(mp_image)
-    face_res = face_det.detect(mp_image)
+    mid_sh_x = (l_sh.x + r_sh.x) / 2.0
+    mid_sh_y = (l_sh.y + r_sh.y) / 2.0
+    mid_ear_x = (l_ear.x + r_ear.x) / 2.0
+    mid_ear_y = (l_ear.y + r_ear.y) / 2.0
 
-    if not pose_res.pose_landmarks:
-        return {"person_present": False}
+    # Neck forward / downward tilt angle relative to vertical torso axis
+    dx = abs(mid_ear_x - mid_sh_x)
+    dy = abs(mid_sh_y - mid_ear_y) + 1e-6
+    forward_angle = math.degrees(math.atan2(dx, dy))
 
-    pose = pose_res.pose_landmarks[0]
-    ear_x = (pose[7].x + pose[8].x) / 2.0
-    ear_y = (pose[7].y + pose[8].y) / 2.0
-    sh_x = (pose[11].x + pose[12].x) / 2.0
-    sh_y = (pose[11].y + pose[12].y) / 2.0
+    # Also track nose-to-shoulder vertical drop ratio (catches head bending down toward desk)
+    shoulder_width = dist(l_sh, r_sh) + 1e-6
+    nose_drop_ratio = (nose.y - mid_sh_y) / shoulder_width
 
-    dy = max(sh_y - ear_y, 1e-4)
-    dx = abs(ear_x - sh_x)
-    neck_angle = math.degrees(math.atan(dx / dy))
-    shoulder_width = euclidean(pose[11], pose[12])
+    # Combined effective neck bend angle
+    effective_angle = round(forward_angle + max(0.0, (nose_drop_ratio + 0.55) * 45.0), 1)
 
-    ear_val = 0.30
-    mar_val = 0.10
-    yaw_ratio = 1.0
-
-    if face_res.face_landmarks:
-        face = face_res.face_landmarks[0]
-        left_ear = compute_ear(face, LEFT_EYE_IDX)
-        right_ear = compute_ear(face, RIGHT_EYE_IDX)
-        ear_val = (left_ear + right_ear) / 2.0
-        mar_val = compute_mar(face)
-
-        d_left = euclidean(face[1], face[234])
-        d_right = max(euclidean(face[1], face[454]), 1e-5)
-        yaw_ratio = d_left / d_right
-
-    skeleton_points = {
-        str(idx): {"x": round(pose[idx].x, 3), "y": round(pose[idx].y, 3)}
-        for idx in [0, 7, 8, 11, 12, 13, 14]
+    skeleton = {
+        "0": {"x": round(nose.x, 4), "y": round(nose.y, 4)},
+        "7": {"x": round(l_ear.x, 4), "y": round(l_ear.y, 4)},
+        "8": {"x": round(r_ear.x, 4), "y": round(r_ear.y, 4)},
+        "11": {"x": round(l_sh.x, 4), "y": round(l_sh.y, 4)},
+        "12": {"x": round(r_sh.x, 4), "y": round(r_sh.y, 4)},
     }
 
-    return {
-        "person_present": True,
-        "neck_angle": round(neck_angle, 2),
-        "shoulder_width": round(shoulder_width, 4),
-        "ear": round(ear_val, 3),
-        "mar": round(mar_val, 3),
-        "yaw_ratio": round(yaw_ratio, 2),
-        "skeleton": skeleton_points,
-    }
+    return effective_angle, round(shoulder_width, 4), skeleton
 
 
 @app.get("/")
-def health():
-    return {"status": "PostureAI Vision API Running", "privacy": "0% video stored"}
+def health_check():
+    return {"status": "ok", "service": "PostureAI Docker Backend", "scan_mode": "10s_sensitive"}
 
 
 @app.post("/calibrate")
 def calibrate(req: FrameRequest):
-    try:
-        frame = decode_base64_image(req.image)
-        if frame is None:
-            return {"success": False, "message": "Invalid camera frame"}
+    frame = decode_base64_image(req.image)
+    if frame is None:
+        return {"success": False, "message": "Invalid camera frame received."}
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if float(np.mean(gray)) < 35.0:
-            return {
-                "success": False,
-                "too_dark": True,
-                "message": "Room is too dark to calibrate. Please turn on the lights.",
-            }
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    pose_res = pose_landmarker.detect(mp_image)
 
-        metrics = extract_metrics(frame)
-        if not metrics.get("person_present"):
-            return {"success": False, "message": "No person detected in frame."}
-
-        calibration_store[req.session_id] = {
-            "base_angle": metrics["neck_angle"],
-            "base_width": metrics["shoulder_width"],
-        }
+    if not pose_res.pose_landmarks:
         return {
-            "success": True,
-            "baseline": calibration_store[req.session_id],
-            "message": "Posture baseline calibrated!",
+            "success": False,
+            "message": "No person detected. Keep your head and shoulders clearly visible in frame.",
         }
-    except Exception as e:
-        return {"success": False, "message": f"Server error: {str(e)}"}
 
+    neck_angle, sh_width, _ = compute_posture_metrics(pose_res.pose_landmarks[0])
+    sessions[req.session_id] = {
+        "neck_angle": neck_angle,
+        "shoulder_width": sh_width,
+    }
 
-@app.post("/reset")
-def reset_session(req: FrameRequest):
-    calibration_store.pop(req.session_id, None)
-    return {"success": True}
+    return {
+        "success": True,
+        "baseline": sessions[req.session_id],
+        "message": "Baseline posture saved successfully.",
+    }
 
 
 @app.post("/analyze")
 def analyze(req: FrameRequest):
-    try:
-        frame = decode_base64_image(req.image)
-        if frame is None:
-            return {"status": "error", "message": "Invalid frame"}
+    frame = decode_base64_image(req.image)
+    if frame is None:
+        return {"person_present": False, "alerts": []}
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        brightness = float(np.mean(gray))
-        if brightness < 35.0:
-            return {
-                "status": "dark",
-                "too_dark": True,
-                "brightness": round(brightness, 1),
-                "message": "Low light detected! Please turn on the lights or uncover your camera.",
-            }
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if float(np.mean(gray)) < 32.0:
+        return {
+            "too_dark": True,
+            "person_present": False,
+            "message": "Room is too dark or camera is covered. Please turn on lights.",
+            "alerts": [],
+        }
 
-        metrics = extract_metrics(frame)
-        if not metrics.get("person_present"):
-            return {
-                "status": "away",
-                "person_present": False,
-                "message": "User left the desk. Timer auto-paused.",
-            }
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-        base = calibration_store.get(
-            req.session_id,
-            {"base_angle": metrics["neck_angle"], "base_width": metrics["shoulder_width"]},
-        )
-        calibration_store.setdefault(req.session_id, base)
+    pose_res = pose_landmarker.detect(mp_image)
+    face_res = face_landmarker.detect(mp_image)
 
-        angle_diff = metrics["neck_angle"] - base["base_angle"]
-        is_slouching = angle_diff > 12.0 or metrics["neck_angle"] > 26.0
-        is_too_close = metrics["shoulder_width"] > (base["base_width"] * 1.25)
-        is_drowsy = metrics["ear"] < 0.21
-        is_yawning = metrics["mar"] > 0.52
-        is_distracted = metrics["yaw_ratio"] < 0.45 or metrics["yaw_ratio"] > 2.2
+    if not pose_res.pose_landmarks and not face_res.face_landmarks:
+        return {"person_present": False, "alerts": []}
 
-        alerts = []
-        if is_slouching:
+    baseline = sessions.get(req.session_id)
+    base_angle = baseline["neck_angle"] if baseline else DEFAULT_NECK_ANGLE
+    base_sh_width = baseline["shoulder_width"] if baseline else None
+
+    alerts: List[str] = []
+    neck_angle = base_angle
+    skeleton = {}
+    ear = 0.30
+    mar = 0.15
+
+    # 1. Posture & Slouch Check
+    if pose_res.pose_landmarks:
+        neck_angle, sh_width, skeleton = compute_posture_metrics(pose_res.pose_landmarks[0])
+        if (neck_angle - base_angle) > SLOUCH_DELTA_DEG:
             alerts.append("slouch")
-        if is_too_close:
+        if base_sh_width and (sh_width / base_sh_width) > PROXIMITY_RATIO:
             alerts.append("proximity")
-        if is_drowsy:
+
+    # 2. Eye Drowsiness, Yawn & Head Distraction Check
+    if face_res.face_landmarks:
+        flms = face_res.face_landmarks[0]
+        ear = compute_ear(flms)
+        mar = compute_mar(flms)
+
+        if ear < EAR_THRESHOLD:
             alerts.append("drowsy")
-        if is_yawning:
+        if mar > MAR_THRESHOLD:
             alerts.append("yawn")
-        if is_distracted:
+
+        # Horizontal head turn check (nose position relative to outer eye corners)
+        left_edge = flms[234].x
+        right_edge = flms[454].x
+        face_span = abs(right_edge - left_edge) + 1e-6
+        nose_offset = abs(flms[1].x - (left_edge + right_edge) / 2.0) / face_span
+        if nose_offset > DISTRACTION_RATIO:
             alerts.append("distracted")
 
-        return {
-            "status": "ok",
-            "too_dark": False,
-            "person_present": True,
-            "brightness": round(brightness, 1),
-            "metrics": metrics,
-            "alerts": alerts,
-        }
-    except Exception as e:
-        return {"status": "error", "message": f"Backend error: {str(e)}"}
+    return {
+        "person_present": True,
+        "too_dark": False,
+        "alerts": alerts,
+        "metrics": {
+            "neck_angle": neck_angle,
+            "baseline_angle": base_angle,
+            "ear": ear,
+            "mar": mar,
+            "skeleton": skeleton,
+        },
+    }
+
+
+@app.post("/reset")
+def reset_session(req: FrameRequest):
+    if req.session_id in sessions:
+        del sessions[req.session_id]
+    return {"success": True}
