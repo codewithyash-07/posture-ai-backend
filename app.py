@@ -1,11 +1,16 @@
 import base64
+import os
 import time
+import urllib.request
 from collections import deque
+
 import cv2
 import mediapipe as mp
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 from pydantic import BaseModel
 
 app = FastAPI(title="PostureAI Backend")
@@ -18,13 +23,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-mp_pose = mp.solutions.pose
-mp_face_mesh = mp.solutions.face_mesh
+# Download official MediaPipe Task models on first startup
+POSE_MODEL_PATH = "pose_landmarker_lite.task"
+FACE_MODEL_PATH = "face_landmarker.task"
 
-pose = mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5)
-face_mesh = mp_face_mesh.FaceMesh(
-    max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5, min_tracking_confidence=0.5
+if not os.path.exists(POSE_MODEL_PATH):
+    urllib.request.urlretrieve(
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+        POSE_MODEL_PATH,
+    )
+
+if not os.path.exists(FACE_MODEL_PATH):
+    urllib.request.urlretrieve(
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        FACE_MODEL_PATH,
+    )
+
+pose_options = vision.PoseLandmarkerOptions(
+    base_options=python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
+    running_mode=vision.RunningMode.IMAGE,
+    num_poses=1,
+    min_pose_detection_confidence=0.5,
 )
+face_options = vision.FaceLandmarkerOptions(
+    base_options=python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
+    running_mode=vision.RunningMode.IMAGE,
+    num_faces=1,
+    min_face_detection_confidence=0.5,
+)
+
+pose_landmarker = vision.PoseLandmarker.create_from_options(pose_options)
+face_landmarker = vision.FaceLandmarker.create_from_options(face_options)
 
 # State & Calibration
 state = {
@@ -44,13 +73,16 @@ state = {
     "focus_score": 100.0,
 }
 
+
 class FrameRequest(BaseModel):
     image: str
     silent_mode: bool = False
-    lang: str = "en"  # "en" or "ur"
+    lang: str = "en"
+
 
 def dist(p1, p2):
     return float(np.linalg.norm(np.array(p1) - np.array(p2)))
+
 
 def compute_ear(landmarks, indices, w, h):
     pts = [(landmarks[i].x * w, landmarks[i].y * h) for i in indices]
@@ -59,22 +91,25 @@ def compute_ear(landmarks, indices, w, h):
     horiz = dist(pts[0], pts[3])
     return (v1 + v2) / (2.0 * horiz + 1e-6)
 
+
 def compute_mar(landmarks, w, h):
-    # Inner lips: top(13), bottom(14), left(78), right(308)
     top = (landmarks[13].x * w, landmarks[13].y * h)
     bottom = (landmarks[14].x * w, landmarks[14].y * h)
     left = (landmarks[78].x * w, landmarks[78].y * h)
     right = (landmarks[308].x * w, landmarks[308].y * h)
     return dist(top, bottom) / (dist(left, right) + 1e-6)
 
+
 @app.get("/")
 def health():
-    return {"status": "PostureAI Backend Running with MAR Yawn & Posture Engine"}
+    return {"status": "PostureAI Backend Running with MediaPipe Tasks Engine"}
+
 
 @app.post("/calibrate")
 def calibrate():
     state["calibrated"] = False
     return {"status": "recalibrating"}
+
 
 @app.post("/reset")
 def reset():
@@ -87,6 +122,7 @@ def reset():
     state["drowsy_frames"] = 0
     state["focus_score"] = 100.0
     return {"status": "reset_done"}
+
 
 @app.post("/analyze")
 def analyze_frame(req: FrameRequest):
@@ -101,9 +137,10 @@ def analyze_frame(req: FrameRequest):
 
     h, w, _ = frame.shape
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-    pose_res = pose.process(rgb)
-    face_res = face_mesh.process(rgb)
+    pose_res = pose_landmarker.detect(mp_image)
+    face_res = face_landmarker.detect(mp_image)
 
     if not pose_res.pose_landmarks:
         return {
@@ -123,7 +160,7 @@ def analyze_frame(req: FrameRequest):
             "keypoints": {},
         }
 
-    lm = pose_res.pose_landmarks.landmark
+    lm = pose_res.pose_landmarks[0]
     l_sh = (lm[11].x * w, lm[11].y * h)
     r_sh = (lm[12].x * w, lm[12].y * h)
     l_ear = (lm[7].x * w, lm[7].y * h)
@@ -144,7 +181,6 @@ def analyze_frame(req: FrameRequest):
         state["base_width"] = max(60.0, sh_width)
         state["calibrated"] = True
 
-    # Prune rolling windows (60s for bends, 120s for yawns)
     while state["slouch_times"] and now - state["slouch_times"][0] > 60:
         state["slouch_times"].popleft()
     while state["yawn_times"] and now - state["yawn_times"][0] > 120:
@@ -154,14 +190,13 @@ def analyze_frame(req: FrameRequest):
     mar = 0.0
     distracted = False
 
-    if face_res.multi_face_landmarks:
-        flm = face_res.multi_face_landmarks[0].landmark
+    if face_res.face_landmarks:
+        flm = face_res.face_landmarks[0]
         left_ear = compute_ear(flm, [33, 160, 158, 133, 153, 144], w, h)
         right_ear = compute_ear(flm, [362, 385, 387, 263, 373, 380], w, h)
         ear = (left_ear + right_ear) / 2.0
         mar = compute_mar(flm, w, h)
 
-        # Head yaw distraction check (nose 1 vs cheeks 234 & 454)
         nose = (flm[1].x * w, flm[1].y * h)
         l_cheek = (flm[234].x * w, flm[234].y * h)
         r_cheek = (flm[454].x * w, flm[454].y * h)
@@ -169,7 +204,6 @@ def analyze_frame(req: FrameRequest):
         if ratio < 0.42 or ratio > 2.35:
             distracted = True
 
-    # Check conditions
     is_slouching = (
         (neck_angle - state["base_angle"] > 12.0)
         or (vert_dist < state["base_vert"] * 0.78)
