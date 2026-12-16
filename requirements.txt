@@ -1,6 +1,6 @@
-fastapi
-uvicorn
-opencv-python-headless
-mediapipe==0.10.32
-numpy
-pydantic
+fastapi==0.115.0
+uvicorn==0.30.6
+mediapipe==0.10.14
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+pydantic==2.9.2
