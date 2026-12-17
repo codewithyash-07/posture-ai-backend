@@ -212,7 +212,6 @@ def health_check():
     return {"status": "ok", "engine": "PostureAI Final Engine + gTTS Urdu"}
 
 
-# Real server-side Urdu/English MP3 Audio endpoint (works on ALL browsers & phones!)
 @app.get("/tts")
 def text_to_speech(text: str = Query(...), lang: str = Query("ur")):
     try:
@@ -292,8 +291,7 @@ def analyze(payload: FramePayload):
         else:
             sess["distracted_start"] = None
 
-        # 3. SMART YAWN CHECK (Eliminates random hand-on-mouth false alarms!)
-        # Case A: Open-mouth yawn sustained for >= 1.2s
+        # 3. Smart Yawn Check
         if metrics["mar"] > 0.58:
             if sess["yawn_start"] is None:
                 sess["yawn_start"] = now
@@ -302,7 +300,6 @@ def analyze(payload: FramePayload):
         else:
             sess["yawn_start"] = None
 
-        # Case B: Covered yawn — requires hand over mouth for >= 1.8s AND (eyes squinting OR mouth partially open)
         if metrics["hand_over_mouth"] and (metrics["ear"] < 0.27 or metrics["mar"] > 0.30):
             if sess["covered_yawn_start"] is None:
                 sess["covered_yawn_start"] = now
@@ -321,7 +318,7 @@ def analyze(payload: FramePayload):
         else:
             sess["drowsy_start"] = None
 
-        # 5. Balanced Proximity Check (laptop + mobile calibrated)
+        # 5. Balanced Proximity Check
         is_mobile = payload.device_type == "mobile"
         too_close_abs = metrics["face_width"] > (0.46 if is_mobile else 0.36)
         too_close_rel = False
