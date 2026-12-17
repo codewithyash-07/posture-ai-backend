@@ -47,7 +47,6 @@ hands_detector = mp_hands.Hands(
     min_tracking_confidence=0.45,
 )
 
-# In-memory RAM-only session store (zero video saved)
 SESSIONS: Dict[str, Dict[str, Any]] = {}
 
 
@@ -139,7 +138,7 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
     # 3. Ear-to-Shoulder Vertical Drop Ratio (forward slouch)
     ear_shoulder_ratio = dy / shoulder_width
 
-    # 4. Head-turn distraction (snappy check)
+    # 4. Head-turn distraction
     ear_span = max(dist_2d(l_ear, r_ear), 0.01)
     nose_offset = abs(nose.x - mid_ear_x) / ear_span
     distracted = nose_offset > 0.22
@@ -156,14 +155,12 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
         mar_val = round(compute_mar(flm), 3)
         mouth_center = ((flm[13].x + flm[14].x) / 2.0, (flm[13].y + flm[14].y) / 2.0)
 
-    # Check if either hand covers mouth area (even if MAR is hidden!)
     hand_over_mouth = False
     target_x = mouth_center[0] if mouth_center else nose.x
     target_y = mouth_center[1] if mouth_center else (nose.y + 0.05)
 
     if hands_res.multi_hand_landmarks:
         for hlm in hands_res.multi_hand_landmarks:
-            # Check palm center (landmark 9) and fingertips (8, 12, 16)
             for idx in (9, 8, 12, 16):
                 pt = hlm.landmark[idx]
                 d = math.hypot(pt.x - target_x, pt.y - target_y)
@@ -197,7 +194,7 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "engine": "PostureAI Instant Engine v2"}
+    return {"status": "ok", "engine": "PostureAI Refined Engine v3"}
 
 
 @app.post("/calibrate")
@@ -237,17 +234,16 @@ def analyze(payload: FramePayload):
         now = time.time()
         alerts: List[str] = []
 
-        # Fast responsive smoothing (0.75 new / 0.25 old)
         if sess["smooth_angle"] is None:
             sess["smooth_angle"] = metrics["neck_angle"]
         else:
             sess["smooth_angle"] = 0.75 * metrics["neck_angle"] + 0.25 * sess["smooth_angle"]
         smooth_angle = round(sess["smooth_angle"], 1)
 
-        # 1. Instant Posture Check (0.35s delay)
-        angle_slouch = smooth_angle > (sess["baseline_angle"] + 5.0)
-        side_tilt = metrics["shoulder_tilt"] > 9.0
-        drop_slouch = metrics["ear_shoulder_ratio"] < (sess["baseline_ear_shoulder_ratio"] * 0.82)
+        # 1. Posture Check (0.35s delay)
+        angle_slouch = smooth_angle > (sess["baseline_angle"] + 5.5)
+        side_tilt = metrics["shoulder_tilt"] > 9.5
+        drop_slouch = metrics["ear_shoulder_ratio"] < (sess["baseline_ear_shoulder_ratio"] * 0.80)
 
         if angle_slouch or side_tilt or drop_slouch:
             if sess["slouch_start"] is None:
@@ -257,17 +253,17 @@ def analyze(payload: FramePayload):
         else:
             sess["slouch_start"] = None
 
-        # 2. Instant Focus / Distraction Check (0.30s delay)
+        # 2. Focus / Distraction Check (0.35s delay)
         if metrics["distracted"]:
             if sess["distracted_start"] is None:
                 sess["distracted_start"] = now
-            elif now - sess["distracted_start"] >= 0.30:
+            elif now - sess["distracted_start"] >= 0.35:
                 alerts.append("distracted")
         else:
             sess["distracted_start"] = None
 
-        # 3. Covered Yawn (Hand over mouth) OR Open-mouth Yawn (0.35s delay)
-        if metrics["hand_over_mouth"] or metrics["mar"] > 0.52:
+        # 3. Covered Yawn OR Open-Mouth Yawn (0.35s delay)
+        if metrics["hand_over_mouth"] or metrics["mar"] > 0.54:
             if sess["yawn_start"] is None:
                 sess["yawn_start"] = now
             elif now - sess["yawn_start"] >= 0.35:
@@ -275,22 +271,23 @@ def analyze(payload: FramePayload):
         else:
             sess["yawn_start"] = None
 
-        # 4. Drowsiness Check (0.60s delay)
+        # 4. Drowsiness Check (0.65s delay)
         if metrics["ear"] < 0.21:
             if sess["drowsy_start"] is None:
                 sess["drowsy_start"] = now
-            elif now - sess["drowsy_start"] >= 0.60:
+            elif now - sess["drowsy_start"] >= 0.65:
                 alerts.append("drowsy")
         else:
             sess["drowsy_start"] = None
 
-        # 5. Smart Screen Proximity (only after calibration, generous laptop/phone buffer)
+        # 5. Laptop & Mobile Safe Distance Check (NO false alerts!)
+        # Only triggers if user is genuinely very close (1.82x on laptop, 1.90x on phone) for 2.2s+
         if sess["calibrated"] and sess["baseline_shoulder_width"]:
-            mult = 1.55 if payload.device_type == "mobile" else 1.48
+            mult = 1.90 if payload.device_type == "mobile" else 1.82
             if metrics["shoulder_width"] > (sess["baseline_shoulder_width"] * mult):
                 if sess["prox_start"] is None:
                     sess["prox_start"] = now
-                elif now - sess["prox_start"] >= 1.0:
+                elif now - sess["prox_start"] >= 2.2:
                     alerts.append("proximity")
             else:
                 sess["prox_start"] = None
