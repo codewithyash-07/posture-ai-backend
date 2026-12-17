@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="PostureAI Real-Time Ergonomic & Focus Engine")
+app = FastAPI(title="PostureAI Instant Ergonomic & Focus Engine")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,6 +21,7 @@ app.add_middleware(
 
 mp_pose = mp.solutions.pose
 mp_face_mesh = mp.solutions.face_mesh
+mp_hands = mp.solutions.hands
 
 pose_detector = mp_pose.Pose(
     static_image_mode=False,
@@ -38,6 +39,14 @@ face_mesh = mp_face_mesh.FaceMesh(
     min_tracking_confidence=0.5,
 )
 
+hands_detector = mp_hands.Hands(
+    static_image_mode=False,
+    max_num_hands=2,
+    model_complexity=0,
+    min_detection_confidence=0.45,
+    min_tracking_confidence=0.45,
+)
+
 # In-memory RAM-only session store (zero video saved)
 SESSIONS: Dict[str, Dict[str, Any]] = {}
 
@@ -45,7 +54,7 @@ SESSIONS: Dict[str, Dict[str, Any]] = {}
 class FramePayload(BaseModel):
     image: str
     session_id: str = "default"
-    device_type: str = "desktop"  # "desktop" or "mobile"
+    device_type: str = "desktop"
 
 
 def get_session(session_id: str) -> Dict[str, Any]:
@@ -53,8 +62,8 @@ def get_session(session_id: str) -> Dict[str, Any]:
         SESSIONS[session_id] = {
             "calibrated": False,
             "baseline_angle": 12.0,
-            "baseline_ear_shoulder_ratio": 0.42,  # vertical ear-to-shoulder distance / shoulder_width
-            "baseline_shoulder_width": None,      # set on calibrate so laptop/phone never false-triggers
+            "baseline_ear_shoulder_ratio": 0.42,
+            "baseline_shoulder_width": None,
             "slouch_start": None,
             "drowsy_start": None,
             "yawn_start": None,
@@ -93,15 +102,14 @@ def compute_mar(landmarks) -> float:
     bottom = landmarks[14]
     left = landmarks[78]
     right = landmarks[308]
-    v = dist_2d(top, bottom)
-    h = dist_2d(left, right)
-    return v / (h + 1e-6)
+    return dist_2d(top, bottom) / (dist_2d(left, right) + 1e-6)
 
 
 def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     pose_res = pose_detector.process(rgb)
     face_res = face_mesh.process(rgb)
+    hands_res = hands_detector.process(rgb)
 
     if not pose_res.pose_landmarks:
         return {"person_present": False}
@@ -111,8 +119,7 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
     l_ear, r_ear = lm[7], lm[8]
     l_sh, r_sh = lm[11], lm[12]
 
-    # Confirm user is actually in front of camera
-    if l_sh.visibility < 0.35 and r_sh.visibility < 0.35:
+    if l_sh.visibility < 0.30 and r_sh.visibility < 0.30:
         return {"person_present": False}
 
     mid_ear_x = (l_ear.x + r_ear.x) / 2.0
@@ -120,31 +127,51 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
     mid_sh_x = (l_sh.x + r_sh.x) / 2.0
     mid_sh_y = (l_sh.y + r_sh.y) / 2.0
 
-    # 1. Shoulder-to-Ear Neck Angle (catches forward lean & sideways tilt)
+    # 1. Shoulder-to-Ear Neck Angle
     dx = abs(mid_ear_x - mid_sh_x)
     dy = max(mid_sh_y - mid_ear_y, 0.01)
     neck_angle = math.degrees(math.atan2(dx, dy))
 
-    # 2. Shoulder Slope (catches sideways leaning / uneven shoulders)
+    # 2. Shoulder Slope (sideways leaning / uneven shoulders)
     shoulder_width = max(dist_2d(l_sh, r_sh), 0.01)
     shoulder_tilt = math.degrees(math.atan2(abs(l_sh.y - r_sh.y), abs(l_sh.x - r_sh.x) + 1e-6))
 
-    # 3. Ear-to-Shoulder Vertical Drop Ratio (catches slouching straight toward camera)
+    # 3. Ear-to-Shoulder Vertical Drop Ratio (forward slouch)
     ear_shoulder_ratio = dy / shoulder_width
 
-    # 4. Head-turn distraction (looking left/right away from screen)
+    # 4. Head-turn distraction (snappy check)
     ear_span = max(dist_2d(l_ear, r_ear), 0.01)
     nose_offset = abs(nose.x - mid_ear_x) / ear_span
-    distracted = nose_offset > 0.24  # snappy, responsive distraction check
+    distracted = nose_offset > 0.22
 
+    # 5. Mouth metrics + Hand-Over-Mouth (covered yawn) detection
     ear_val = 0.30
     mar_val = 0.20
+    mouth_center = None
     if face_res.multi_face_landmarks:
         flm = face_res.multi_face_landmarks[0].landmark
         left_ear_ratio = compute_ear(flm, [33, 160, 158, 133, 153, 144])
         right_ear_ratio = compute_ear(flm, [362, 385, 387, 263, 373, 380])
         ear_val = round((left_ear_ratio + right_ear_ratio) / 2.0, 3)
         mar_val = round(compute_mar(flm), 3)
+        mouth_center = ((flm[13].x + flm[14].x) / 2.0, (flm[13].y + flm[14].y) / 2.0)
+
+    # Check if either hand covers mouth area (even if MAR is hidden!)
+    hand_over_mouth = False
+    target_x = mouth_center[0] if mouth_center else nose.x
+    target_y = mouth_center[1] if mouth_center else (nose.y + 0.05)
+
+    if hands_res.multi_hand_landmarks:
+        for hlm in hands_res.multi_hand_landmarks:
+            # Check palm center (landmark 9) and fingertips (8, 12, 16)
+            for idx in (9, 8, 12, 16):
+                pt = hlm.landmark[idx]
+                d = math.hypot(pt.x - target_x, pt.y - target_y)
+                if d < max(ear_span * 0.65, 0.09):
+                    hand_over_mouth = True
+                    break
+            if hand_over_mouth:
+                break
 
     skeleton = {
         "0": {"x": round(nose.x, 3), "y": round(nose.y, 3)},
@@ -160,9 +187,9 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
         "shoulder_tilt": round(shoulder_tilt, 1),
         "ear_shoulder_ratio": round(ear_shoulder_ratio, 3),
         "shoulder_width": round(shoulder_width, 3),
-        "nose_offset": round(nose_offset, 2),
         "ear": ear_val,
         "mar": mar_val,
+        "hand_over_mouth": hand_over_mouth,
         "distracted": distracted,
         "skeleton": skeleton,
     }
@@ -170,7 +197,7 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "engine": "PostureAI Smooth RAM-Only Engine"}
+    return {"status": "ok", "engine": "PostureAI Instant Engine v2"}
 
 
 @app.post("/calibrate")
@@ -210,61 +237,60 @@ def analyze(payload: FramePayload):
         now = time.time()
         alerts: List[str] = []
 
-        # Smooth neck angle with exponential moving average (prevents jitter)
+        # Fast responsive smoothing (0.75 new / 0.25 old)
         if sess["smooth_angle"] is None:
             sess["smooth_angle"] = metrics["neck_angle"]
         else:
-            sess["smooth_angle"] = 0.6 * metrics["neck_angle"] + 0.4 * sess["smooth_angle"]
+            sess["smooth_angle"] = 0.75 * metrics["neck_angle"] + 0.25 * sess["smooth_angle"]
         smooth_angle = round(sess["smooth_angle"], 1)
 
-        # 1. Shoulder & Ear Posture Check (slouch OR uneven sideways tilt OR ear-shoulder drop)
-        angle_slouch = smooth_angle > (sess["baseline_angle"] + 5.5)
-        side_tilt = metrics["shoulder_tilt"] > 10.0
-        drop_slouch = metrics["ear_shoulder_ratio"] < (sess["baseline_ear_shoulder_ratio"] * 0.80)
+        # 1. Instant Posture Check (0.35s delay)
+        angle_slouch = smooth_angle > (sess["baseline_angle"] + 5.0)
+        side_tilt = metrics["shoulder_tilt"] > 9.0
+        drop_slouch = metrics["ear_shoulder_ratio"] < (sess["baseline_ear_shoulder_ratio"] * 0.82)
 
         if angle_slouch or side_tilt or drop_slouch:
             if sess["slouch_start"] is None:
                 sess["slouch_start"] = now
-            elif now - sess["slouch_start"] >= 1.2:
+            elif now - sess["slouch_start"] >= 0.35:
                 alerts.append("slouch")
         else:
             sess["slouch_start"] = None
 
-        # 2. Fast & Responsive Focus / Distraction Check (> 0.9s looking away)
+        # 2. Instant Focus / Distraction Check (0.30s delay)
         if metrics["distracted"]:
             if sess["distracted_start"] is None:
                 sess["distracted_start"] = now
-            elif now - sess["distracted_start"] >= 0.9:
+            elif now - sess["distracted_start"] >= 0.30:
                 alerts.append("distracted")
         else:
             sess["distracted_start"] = None
 
-        # 3. Drowsiness Check (EAR < 0.21 sustained > 1.5s)
-        if metrics["ear"] < 0.21:
-            if sess["drowsy_start"] is None:
-                sess["drowsy_start"] = now
-            elif now - sess["drowsy_start"] >= 1.5:
-                alerts.append("drowsy")
-        else:
-            sess["drowsy_start"] = None
-
-        # 4. Yawn Check (MAR > 0.56 sustained > 1.0s)
-        if metrics["mar"] > 0.56:
+        # 3. Covered Yawn (Hand over mouth) OR Open-mouth Yawn (0.35s delay)
+        if metrics["hand_over_mouth"] or metrics["mar"] > 0.52:
             if sess["yawn_start"] is None:
                 sess["yawn_start"] = now
-            elif now - sess["yawn_start"] >= 1.0:
+            elif now - sess["yawn_start"] >= 0.35:
                 alerts.append("yawn")
         else:
             sess["yawn_start"] = None
 
-        # 5. Smart Screen Proximity Check (only if calibrated, laptop/phone friendly!)
+        # 4. Drowsiness Check (0.60s delay)
+        if metrics["ear"] < 0.21:
+            if sess["drowsy_start"] is None:
+                sess["drowsy_start"] = now
+            elif now - sess["drowsy_start"] >= 0.60:
+                alerts.append("drowsy")
+        else:
+            sess["drowsy_start"] = None
+
+        # 5. Smart Screen Proximity (only after calibration, generous laptop/phone buffer)
         if sess["calibrated"] and sess["baseline_shoulder_width"]:
-            # Allow generous 1.48x buffer on laptop / 1.55x on phone so normal seating never false-triggers
             mult = 1.55 if payload.device_type == "mobile" else 1.48
             if metrics["shoulder_width"] > (sess["baseline_shoulder_width"] * mult):
                 if sess["prox_start"] is None:
                     sess["prox_start"] = now
-                elif now - sess["prox_start"] >= 1.8:
+                elif now - sess["prox_start"] >= 1.0:
                     alerts.append("proximity")
             else:
                 sess["prox_start"] = None
@@ -278,6 +304,7 @@ def analyze(payload: FramePayload):
                 "baseline_angle": sess["baseline_angle"],
                 "ear": metrics["ear"],
                 "mar": metrics["mar"],
+                "hand_over_mouth": metrics["hand_over_mouth"],
                 "skeleton": metrics["skeleton"],
             },
         }
