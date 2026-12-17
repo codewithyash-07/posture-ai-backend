@@ -1,15 +1,18 @@
 import base64
+import io
 import math
 import time
 from typing import Dict, Any, List
 import cv2
 import numpy as np
 import mediapipe as mp
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from gtts import gTTS
 
-app = FastAPI(title="PostureAI Final High-Accuracy Engine")
+app = FastAPI(title="PostureAI Final Engine with Real Urdu TTS")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,11 +46,10 @@ hands_detector = mp_hands.Hands(
     static_image_mode=False,
     max_num_hands=2,
     model_complexity=0,
-    min_detection_confidence=0.40,
-    min_tracking_confidence=0.40,
+    min_detection_confidence=0.45,
+    min_tracking_confidence=0.45,
 )
 
-# RAM-only session store (zero video saved)
 SESSIONS: Dict[str, Dict[str, Any]] = {}
 
 
@@ -68,6 +70,7 @@ def get_session(session_id: str) -> Dict[str, Any]:
             "slouch_start": None,
             "drowsy_start": None,
             "yawn_start": None,
+            "covered_yawn_start": None,
             "distracted_start": None,
             "prox_start": None,
             "smooth_angle": None,
@@ -183,7 +186,7 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
         for hlm in hands_res.multi_hand_landmarks:
             for idx in (9, 8, 12, 16):
                 pt = hlm.landmark[idx]
-                if math.hypot(pt.x - target_x, pt.y - target_y) < max(face_width * 0.65, 0.09):
+                if math.hypot(pt.x - target_x, pt.y - target_y) < max(face_width * 0.55, 0.08):
                     hand_over_mouth = True
                     break
             if hand_over_mouth:
@@ -206,7 +209,20 @@ def extract_metrics(frame_bgr: np.ndarray) -> Dict[str, Any]:
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "engine": "PostureAI Final Cross-Device Engine"}
+    return {"status": "ok", "engine": "PostureAI Final Engine + gTTS Urdu"}
+
+
+# Real server-side Urdu/English MP3 Audio endpoint (works on ALL browsers & phones!)
+@app.get("/tts")
+def text_to_speech(text: str = Query(...), lang: str = Query("ur")):
+    try:
+        tts_lang = "ur" if lang == "ur" else "en"
+        mp3_fp = io.BytesIO()
+        gTTS(text=text, lang=tts_lang, slow=False).write_to_fp(mp3_fp)
+        mp3_fp.seek(0)
+        return StreamingResponse(mp3_fp, media_type="audio/mpeg")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/calibrate")
@@ -276,14 +292,25 @@ def analyze(payload: FramePayload):
         else:
             sess["distracted_start"] = None
 
-        # 3. Covered Yawn OR Open-Mouth Yawn (0.35s)
-        if metrics["hand_over_mouth"] or metrics["mar"] > 0.54:
+        # 3. SMART YAWN CHECK (Eliminates random hand-on-mouth false alarms!)
+        # Case A: Open-mouth yawn sustained for >= 1.2s
+        if metrics["mar"] > 0.58:
             if sess["yawn_start"] is None:
                 sess["yawn_start"] = now
-            elif now - sess["yawn_start"] >= 0.35:
+            elif now - sess["yawn_start"] >= 1.2:
                 alerts.append("yawn")
         else:
             sess["yawn_start"] = None
+
+        # Case B: Covered yawn — requires hand over mouth for >= 1.8s AND (eyes squinting OR mouth partially open)
+        if metrics["hand_over_mouth"] and (metrics["ear"] < 0.27 or metrics["mar"] > 0.30):
+            if sess["covered_yawn_start"] is None:
+                sess["covered_yawn_start"] = now
+            elif now - sess["covered_yawn_start"] >= 1.8:
+                if "yawn" not in alerts:
+                    alerts.append("yawn")
+        else:
+            sess["covered_yawn_start"] = None
 
         # 4. Drowsiness Check (0.65s)
         if metrics["ear"] < 0.21:
