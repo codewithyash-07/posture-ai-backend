@@ -1,6 +1,7 @@
-fastapi>=0.115.0
-uvicorn[standard]>=0.30.0
-opencv-python-headless>=4.10.0.84
-mediapipe==0.10.15
-numpy>=1.26.4,<2.0.0
-pydantic>=2.7.0
+fastapi
+uvicorn
+pydantic
+numpy
+opencv-python-headless
+mediapipe==0.10.21
+gTTS
