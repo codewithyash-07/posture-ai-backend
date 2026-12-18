@@ -63,7 +63,6 @@ def dist(p1, p2):
 
 
 def calc_ear(landmarks, indices):
-    # Eye Aspect Ratio (vertical / horizontal)
     p1, p2, p3, p4, p5, p6 = [landmarks[i] for i in indices]
     v1 = dist(p2, p6)
     v2 = dist(p3, p5)
@@ -72,7 +71,6 @@ def calc_ear(landmarks, indices):
 
 
 def calc_mar(landmarks):
-    # Mouth Aspect Ratio (inner lips)
     top = landmarks[13]
     bottom = landmarks[14]
     left = landmarks[78]
@@ -84,7 +82,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini)"}
 
 
 @app.post("/analyze")
@@ -111,23 +109,19 @@ async def analyze(request: Request):
     l_ear = lm[7]
     r_ear = lm[8]
 
-    # Midpoints for neck & shoulder calculations
     mid_sh_x = (l_sh.x + r_sh.x) / 2.0
     mid_sh_y = (l_sh.y + r_sh.y) / 2.0
     mid_ear_x = (l_ear.x + r_ear.x) / 2.0
     mid_ear_y = (l_ear.y + r_ear.y) / 2.0
 
-    # Neck forward/side angle in degrees relative to vertical
     dx = mid_ear_x - mid_sh_x
     dy = mid_sh_y - mid_ear_y
     neck_angle = abs(math.degrees(math.atan2(dx, max(dy, 1e-6))))
 
-    # Shoulder tilt in degrees
     sh_dx = abs(r_sh.x - l_sh.x)
     sh_dy = r_sh.y - l_sh.y
     shoulder_tilt = math.degrees(math.atan2(sh_dy, max(sh_dx, 1e-6)))
 
-    # Default face metrics
     ear_val = 0.30
     mar_val = 0.15
     face_width = state["last_metrics"]["face_width"]
@@ -138,7 +132,7 @@ async def analyze(request: Request):
         right_eye = calc_ear(flm, [362, 385, 387, 263, 373, 380])
         ear_val = (left_eye + right_eye) / 2.0
         mar_val = calc_mar(flm)
-        face_width = dist(flm[234], flm[454])  # cheek-to-cheek normalized width
+        face_width = dist(flm[234], flm[454])
 
     metrics = {
         "neck_angle": round(neck_angle, 1),
@@ -155,7 +149,6 @@ async def analyze(request: Request):
     }
     state["last_metrics"] = metrics
 
-    # Smart alert checks relative to calibrated baseline
     alerts = []
     if neck_angle > state["baseline_neck"] + 12:
         alerts.append("Straighten your neck")
@@ -223,27 +216,22 @@ async def ask_coach(request: Request):
 
     user_prompt = f"Live posture stats (use only if relevant): {stats}\nUser asks: {user_message}"
 
-    api_key = os.getenv("GROQ_API_KEY")
+    api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        return {"reply": "GROQ_API_KEY is missing on the server. Add it in Render Environment Variables."}
+        return {"reply": "GEMINI_API_KEY is missing on the server. Add it in Render Environment Variables."}
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"parts": [{"text": user_prompt}]}],
+        "generationConfig": {"maxOutputTokens": 220, "temperature": 0.6},
+    }
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            res = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": "llama-3.1-8b-instant",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "max_tokens": 220,
-                    "temperature": 0.6,
-                },
-            )
+            res = await client.post(url, json=payload)
             res.raise_for_status()
-            reply = res.json()["choices"][0]["message"]["content"]
+            reply = res.json()["candidates"][0]["content"]["parts"][0]["text"]
             return {"reply": reply}
     except Exception as e:
         return {"reply": f"Coach error: {str(e)}"}
