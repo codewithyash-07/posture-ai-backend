@@ -208,6 +208,7 @@ async def ask_coach(request: Request):
     user_message = data.get("message", "")
     stats = data.get("stats", {})
     language = data.get("language", "english")
+    source = data.get("source", "chat")
 
     lang_rules = {
         "english": "Reply in natural, clear English.",
@@ -220,11 +221,12 @@ async def ask_coach(request: Request):
     lang_instruction = lang_rules.get(language, lang_rules["english"])
 
     system_prompt = (
-        "You are Coco, a cute, smart, friendly voice assistant for students and developers inside PostureAI. "
+        "You are Coco, a cute, smart, friendly AI assistant for students and developers inside PostureAI. "
         f"{lang_instruction} "
+        f"The user is interacting via {source}. "
         "CRITICAL RULE: Always answer the user's ACTUAL question first and directly! "
         "If the user asks a study, coding, or general question (like 'deadlock in one line'), ONLY answer that question concisely—do NOT bring up posture or focus scores unless they ask about posture/status. "
-        "Keep answers concise (1 to 3 short sentences) because they will be read aloud by voice."
+        "Keep answers concise (1 to 3 short sentences) because they may be read aloud by voice."
     )
 
     groq_key = os.getenv("GROQ_API_KEY")
@@ -243,7 +245,7 @@ async def ask_coach(request: Request):
         "model": "openai/gpt-oss-120b",
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Live posture stats: {stats}\nQuestion: {user_message}"},
+            {"role": "user", "content": f"Live posture stats (use only if asked): {stats}\nQuestion: {user_message}"},
         ],
         "temperature": 0.6,
         "max_tokens": 220,
