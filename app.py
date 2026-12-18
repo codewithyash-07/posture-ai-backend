@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-app = FastAPI(title="PostureAI Coco Backend")
+app = FastAPI(title="PostureAI Coco Backend (Groq Cloud)")
 
 # Explicit CORS for Netlify & local frontend
 app.add_middleware(
@@ -84,7 +84,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini 3.8 Flash)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Groq Cloud)"}
 
 
 @app.post("/analyze")
@@ -219,58 +219,50 @@ async def ask_coach(request: Request):
     }
     lang_instruction = lang_rules.get(language, lang_rules["english"])
 
-    prompt = (
+    system_prompt = (
         "You are Coco, a cute, smart, friendly voice assistant for students and developers inside PostureAI. "
         f"{lang_instruction} "
         "You give ergonomic/posture/focus coaching using live stats when relevant, "
         "and answer general study, coding, or tech questions directly. "
-        "Keep answers concise (2 to 3 short sentences) because they will be read aloud by voice.\n\n"
-        f"Live posture stats (use only if relevant): {stats}\n"
-        f"User asks: {user_message}"
+        "Keep answers concise (2 to 3 short sentences) because they will be read aloud by voice."
     )
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
+    groq_key = os.getenv("GROQ_API_KEY")
+    if not groq_key:
         return JSONResponse(
-            {"reply": "GEMINI_API_KEY is missing on the server. Add it in Render Environment Variables."},
+            {"reply": "GROQ_API_KEY is missing on Render. Add it in Environment Variables."},
             headers={"Access-Control-Allow-Origin": "*"},
         )
 
-    url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Content-Type": "application/json",
-        "x-goog-api-key": api_key,
+        "Authorization": f"Bearer {groq_key}",
+    }
+    payload = {
+        "model": "openai/gpt-oss-120b",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Live posture stats: {stats}\nQuestion: {user_message}"},
+        ],
+        "temperature": 0.6,
+        "max_tokens": 220,
     }
 
-    # First try gemini-3.8-flash (latest, fast, no 503), fallback to gemini-4-hydrogen
-    models_to_try = ["gemini-3.8-flash", "gemini-4-hydrogen"]
-    last_error = "All models failed"
-
-    timeout = httpx.Timeout(25.0, connect=8.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        for model_name in models_to_try:
-            payload = {
-                "model": model_name,
-                "input": prompt,
-            }
-            try:
-                res = await client.post(url, headers=headers, json=payload)
-                if res.status_code == 200:
-                    body = res.json()
-                    reply = body.get("output_text") or (
-                        body["outputs"][-1]["text"] if body.get("outputs") else str(body)
-                    )
-                    return JSONResponse(
-                        {"reply": reply},
-                        headers={"Access-Control-Allow-Origin": "*"},
-                    )
-                last_error = f"{model_name} ({res.status_code}): {res.text[:160]}"
-            except httpx.TimeoutException:
-                last_error = f"{model_name} timed out"
-            except Exception as e:
-                last_error = f"{model_name} error: {type(e).__name__} - {str(e)}"
-
-    return JSONResponse(
-        {"reply": f"Coach busy right now: {last_error}"},
-        headers={"Access-Control-Allow-Origin": "*"},
-    )
+    try:
+        timeout = httpx.Timeout(20.0, connect=8.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            res = await client.post(url, headers=headers, json=payload)
+            if res.status_code != 200:
+                return JSONResponse(
+                    {"reply": f"Groq API {res.status_code}: {res.text[:200]}"},
+                    headers={"Access-Control-Allow-Origin": "*"},
+                )
+            body = res.json()
+            reply = body["choices"][0]["message"]["content"].strip()
+            return JSONResponse({"reply": reply}, headers={"Access-Control-Allow-Origin": "*"})
+    except Exception as e:
+        return JSONResponse(
+            {"reply": f"Groq error: {type(e).__name__} - {str(e)}"},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
