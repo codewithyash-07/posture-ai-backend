@@ -84,7 +84,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Low-RAM + Gemini 4 Hydrogen)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Auto-Fallback Ready)"}
 
 
 @app.post("/analyze")
@@ -241,32 +241,36 @@ async def ask_coach(request: Request):
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
-    payload = {
-        "model": "gemini-4-hydrogen",
-        "input": prompt,
-    }
 
-    try:
-        timeout = httpx.Timeout(55.0, connect=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            res = await client.post(url, headers=headers, json=payload)
-            if res.status_code != 200:
-                return JSONResponse(
-                    {"reply": f"API {res.status_code}: {res.text[:200]}"},
-                    headers={"Access-Control-Allow-Origin": "*"},
-                )
-            body = res.json()
-            reply = body.get("output_text") or (
-                body["outputs"][-1]["text"] if body.get("outputs") else str(body)
-            )
-            return JSONResponse({"reply": reply}, headers={"Access-Control-Allow-Origin": "*"})
-    except httpx.TimeoutException:
-        return JSONResponse(
-            {"reply": "Gemini API took too long (>55s). Try a shorter question or check API status."},
-            headers={"Access-Control-Allow-Origin": "*"},
-        )
-    except Exception as e:
-        return JSONResponse(
-            {"reply": f"Coach error: {type(e).__name__} - {str(e)}"},
-            headers={"Access-Control-Allow-Origin": "*"},
-        )
+    # Try gemini-4-hydrogen first; auto-fallback if 503/high demand/timeout
+    models_to_try = ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-2.0-flash"]
+    last_error = "All models failed"
+
+    timeout = httpx.Timeout(20.0, connect=8.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for model_name in models_to_try:
+            payload = {
+                "model": model_name,
+                "input": prompt,
+            }
+            try:
+                res = await client.post(url, headers=headers, json=payload)
+                if res.status_code == 200:
+                    body = res.json()
+                    reply = body.get("output_text") or (
+                        body["outputs"][-1]["text"] if body.get("outputs") else str(body)
+                    )
+                    return JSONResponse(
+                        {"reply": reply},
+                        headers={"Access-Control-Allow-Origin": "*"},
+                    )
+                last_error = f"{model_name} ({res.status_code}): {res.text[:160]}"
+            except httpx.TimeoutException:
+                last_error = f"{model_name} timed out"
+            except Exception as e:
+                last_error = f"{model_name} error: {type(e).__name__} - {str(e)}"
+
+    return JSONResponse(
+        {"reply": f"Coach busy right now: {last_error}"},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
