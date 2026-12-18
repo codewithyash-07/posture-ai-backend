@@ -230,13 +230,14 @@ async def ask_coach(request: Request):
     }
 
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             res = await client.post(url, headers=headers, json=payload)
-            res.raise_for_status()
+            if res.status_code != 200:
+                return {"reply": f"API {res.status_code}: {res.text[:250]}"}
             body = res.json()
             reply = body.get("output_text") or (
                 body["outputs"][-1]["text"] if body.get("outputs") else str(body)
             )
             return {"reply": reply}
     except Exception as e:
-        return {"reply": f"Coach error: {str(e)}"}
+        return {"reply": f"Coach error: {type(e).__name__} - {str(e)}"}
