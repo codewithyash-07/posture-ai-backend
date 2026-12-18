@@ -7,16 +7,18 @@ import numpy as np
 import mediapipe as mp
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 app = FastAPI(title="PostureAI Coco Backend")
 
-# Allow Netlify & local frontend requests
+# Explicit CORS for Netlify & local frontend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 # ---------- MediaPipe Setup ----------
@@ -82,7 +84,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini 4 Hydrogen)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Fast CORS Fix)"}
 
 
 @app.post("/analyze")
@@ -188,6 +190,18 @@ def reset():
     return {"status": "reset"}
 
 
+@app.options("/coach")
+async def coach_options():
+    return JSONResponse(
+        content={"ok": True},
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "*",
+        },
+    )
+
+
 @app.post("/coach")
 async def ask_coach(request: Request):
     data = await request.json()
@@ -210,14 +224,17 @@ async def ask_coach(request: Request):
         f"{lang_instruction} "
         "You give ergonomic/posture/focus coaching using live stats when relevant, "
         "and answer general study, coding, or tech questions directly. "
-        "Keep answers concise (2 to 4 short sentences) because they will be read aloud by voice.\n\n"
+        "Keep answers concise (2 to 3 short sentences) because they will be read aloud by voice.\n\n"
         f"Live posture stats (use only if relevant): {stats}\n"
         f"User asks: {user_message}"
     )
 
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        return {"reply": "GEMINI_API_KEY is missing on the server. Add it in Render Environment Variables."}
+        return JSONResponse(
+            {"reply": "GEMINI_API_KEY is missing on the server. Add it in Render Environment Variables."},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
 
     url = "https://generativelanguage.googleapis.com/v1beta/interactions"
     headers = {
@@ -230,14 +247,26 @@ async def ask_coach(request: Request):
     }
 
     try:
-        async with httpx.AsyncClient(timeout=60) as client:
+        timeout = httpx.Timeout(25.0, connect=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             res = await client.post(url, headers=headers, json=payload)
             if res.status_code != 200:
-                return {"reply": f"API {res.status_code}: {res.text[:250]}"}
+                return JSONResponse(
+                    {"reply": f"API {res.status_code}: {res.text[:200]}"},
+                    headers={"Access-Control-Allow-Origin": "*"},
+                )
             body = res.json()
             reply = body.get("output_text") or (
                 body["outputs"][-1]["text"] if body.get("outputs") else str(body)
             )
-            return {"reply": reply}
+            return JSONResponse({"reply": reply}, headers={"Access-Control-Allow-Origin": "*"})
+    except httpx.TimeoutException:
+        return JSONResponse(
+            {"reply": "Coco timed out waiting for Gemini API. Try asking again in a second!"},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
     except Exception as e:
-        return {"reply": f"Coach error: {type(e).__name__} - {str(e)}"}
+        return JSONResponse(
+            {"reply": f"Coach error: {type(e).__name__} - {str(e)}"},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
