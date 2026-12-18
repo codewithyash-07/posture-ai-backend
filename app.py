@@ -222,9 +222,9 @@ async def ask_coach(request: Request):
     system_prompt = (
         "You are Coco, a cute, smart, friendly voice assistant for students and developers inside PostureAI. "
         f"{lang_instruction} "
-        "You give ergonomic/posture/focus coaching using live stats when relevant, "
-        "and answer general study, coding, or tech questions directly. "
-        "Keep answers concise (2 to 3 short sentences) because they will be read aloud by voice."
+        "CRITICAL RULE: Always answer the user's ACTUAL question first and directly! "
+        "If the user asks a study, coding, or general question (like 'deadlock in one line'), ONLY answer that question concisely—do NOT bring up posture or focus scores unless they ask about posture/status. "
+        "Keep answers concise (1 to 3 short sentences) because they will be read aloud by voice."
     )
 
     groq_key = os.getenv("GROQ_API_KEY")
