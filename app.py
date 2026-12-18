@@ -1,20 +1,16 @@
-import base64
-import math
 import os
-import subprocess
-import time
-from collections import deque
-
+import math
+import base64
 import cv2
-import mediapipe as mp
+import httpx
 import numpy as np
-from fastapi import FastAPI
+import mediapipe as mp
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 
-app = FastAPI(title="PostureAI Backend")
+app = FastAPI(title="PostureAI Coco Backend")
 
-# CORS configuration (allows requests from Netlify, localhost, etc.)
+# Allow Netlify & local frontend requests
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -23,81 +19,38 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# MediaPipe initialization
+# ---------- MediaPipe Setup ----------
 mp_pose = mp.solutions.pose
 mp_face_mesh = mp.solutions.face_mesh
 
 pose = mp_pose.Pose(
-    static_image_mode=False,
-    model_complexity=0,
+    static_image_mode=True,
+    model_complexity=1,
     min_detection_confidence=0.5,
-    min_tracking_confidence=0.5,
 )
 face_mesh = mp_face_mesh.FaceMesh(
-    static_image_mode=False,
+    static_image_mode=True,
     max_num_faces=1,
     refine_landmarks=True,
     min_detection_confidence=0.5,
-    min_tracking_confidence=0.5,
 )
 
-# State tracking
+# ---------- Calibration State ----------
 state = {
-    "calibrated_angle": 12.0,
-    "last_angle": 0.0,
-    "total_slouches": 0,
-    "total_drowsy": 0,
-    "total_distracted": 0,
-    "bend_timestamps": deque(),
-    "is_slouching": False,
-    "focus_score": 100,
-    "last_notif_time": 0,
+    "baseline_neck": 12.0,
+    "baseline_tilt": 0.0,
+    "baseline_face_w": 0.24,
+    "last_metrics": {
+        "neck_angle": 0.0,
+        "shoulder_tilt": 0.0,
+        "ear": 0.30,
+        "mar": 0.15,
+        "face_width": 0.24,
+    },
 }
 
-LEFT_EYE = [33, 160, 158, 133, 153, 144]
-RIGHT_EYE = [362, 385, 387, 263, 373, 380]
-
-
-class FrameRequest(BaseModel):
-    image: str
-    silent_mode: bool = False
-
-
-def send_windows_notification(title: str, message: str):
-    """Send balloon notification only when running on Windows."""
-    if os.name != "nt":
-        return
-    now = time.time()
-    if now - state["last_notif_time"] < 6:
-        return
-    state["last_notif_time"] = now
-    ps_script = f"""
-    Add-Type -AssemblyName System.Windows.Forms
-    $notify = New-Object System.Windows.Forms.NotifyIcon
-    $notify.Icon = [System.Drawing.SystemIcons]::Warning
-    $notify.BalloonTipIcon = 'Warning'
-    $notify.BalloonTipTitle = '{title}'
-    $notify.BalloonTipText = '{message}'
-    $notify.Visible = $true
-    $notify.ShowBalloonTip(4000)
-    Start-Sleep -Seconds 4
-    $notify.Dispose()
-    """
-    try:
-        subprocess.Popen(["powershell", "-WindowStyle", "Hidden", "-Command", ps_script])
-    except Exception:
-        pass
-
-
-def calc_ear(landmarks, indices, w, h):
-    pts = [(landmarks[i].x * w, landmarks[i].y * h) for i in indices]
-    v1 = math.dist(pts[1], pts[5])
-    v2 = math.dist(pts[2], pts[4])
-    horiz = math.dist(pts[0], pts[3])
-    return (v1 + v2) / (2.0 * horiz) if horiz > 0 else 0.0
-
-
-def decode_base64_image(data_url: str):
+# ---------- Helper Math Functions ----------
+def decode_image(data_url: str):
     if "," in data_url:
         data_url = data_url.split(",", 1)[1]
     img_bytes = base64.b64decode(data_url)
@@ -105,148 +58,192 @@ def decode_base64_image(data_url: str):
     return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
 
+def dist(p1, p2):
+    return math.hypot(p1.x - p2.x, p1.y - p2.y)
+
+
+def calc_ear(landmarks, indices):
+    # Eye Aspect Ratio (vertical / horizontal)
+    p1, p2, p3, p4, p5, p6 = [landmarks[i] for i in indices]
+    v1 = dist(p2, p6)
+    v2 = dist(p3, p5)
+    h = dist(p1, p4)
+    return (v1 + v2) / (2.0 * h) if h > 1e-6 else 0.3
+
+
+def calc_mar(landmarks):
+    # Mouth Aspect Ratio (inner lips)
+    top = landmarks[13]
+    bottom = landmarks[14]
+    left = landmarks[78]
+    right = landmarks[308]
+    h = dist(left, right)
+    return dist(top, bottom) / h if h > 1e-6 else 0.1
+
+
+# ---------- Endpoints ----------
 @app.get("/")
-def root():
-    return {"status": "AI Posture & Voice Coach Backend Running"}
+def health_check():
+    return {"status": "ok", "service": "PostureAI Coco Backend"}
+
+
+@app.post("/analyze")
+async def analyze(request: Request):
+    body = await request.json()
+    image_b64 = body.get("image")
+    if not image_b64:
+        return {"person_present": False, "metrics": {}, "alerts": []}
+
+    frame = decode_image(image_b64)
+    if frame is None:
+        return {"person_present": False, "metrics": {}, "alerts": []}
+
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    pose_res = pose.process(rgb)
+    face_res = face_mesh.process(rgb)
+
+    if not pose_res.pose_landmarks:
+        return {"person_present": False, "metrics": {}, "alerts": []}
+
+    lm = pose_res.pose_landmarks.landmark
+    l_sh = lm[11]
+    r_sh = lm[12]
+    l_ear = lm[7]
+    r_ear = lm[8]
+
+    # Midpoints for neck & shoulder calculations
+    mid_sh_x = (l_sh.x + r_sh.x) / 2.0
+    mid_sh_y = (l_sh.y + r_sh.y) / 2.0
+    mid_ear_x = (l_ear.x + r_ear.x) / 2.0
+    mid_ear_y = (l_ear.y + r_ear.y) / 2.0
+
+    # Neck forward/side angle in degrees relative to vertical
+    dx = mid_ear_x - mid_sh_x
+    dy = mid_sh_y - mid_ear_y
+    neck_angle = abs(math.degrees(math.atan2(dx, max(dy, 1e-6))))
+
+    # Shoulder tilt in degrees
+    sh_dx = abs(r_sh.x - l_sh.x)
+    sh_dy = r_sh.y - l_sh.y
+    shoulder_tilt = math.degrees(math.atan2(sh_dy, max(sh_dx, 1e-6)))
+
+    # Default face metrics
+    ear_val = 0.30
+    mar_val = 0.15
+    face_width = state["last_metrics"]["face_width"]
+
+    if face_res.multi_face_landmarks:
+        flm = face_res.multi_face_landmarks[0].landmark
+        left_eye = calc_ear(flm, [33, 160, 158, 133, 153, 144])
+        right_eye = calc_ear(flm, [362, 385, 387, 263, 373, 380])
+        ear_val = (left_eye + right_eye) / 2.0
+        mar_val = calc_mar(flm)
+        face_width = dist(flm[234], flm[454])  # cheek-to-cheek normalized width
+
+    metrics = {
+        "neck_angle": round(neck_angle, 1),
+        "shoulder_tilt": round(shoulder_tilt, 1),
+        "ear": round(ear_val, 3),
+        "mar": round(mar_val, 3),
+        "face_width": round(face_width, 3),
+        "skeleton": {
+            "7": {"x": l_ear.x, "y": l_ear.y},
+            "8": {"x": r_ear.x, "y": r_ear.y},
+            "11": {"x": l_sh.x, "y": l_sh.y},
+            "12": {"x": r_sh.x, "y": r_sh.y},
+        },
+    }
+    state["last_metrics"] = metrics
+
+    # Smart alert checks relative to calibrated baseline
+    alerts = []
+    if neck_angle > state["baseline_neck"] + 12:
+        alerts.append("Straighten your neck")
+    if abs(shoulder_tilt - state["baseline_tilt"]) > 8:
+        alerts.append("Level your shoulders")
+    if face_width > max(0.36, state["baseline_face_w"] + 0.11):
+        alerts.append("Too close to screen")
+    if ear_val < 0.21:
+        alerts.append("Eyes look drowsy — blink or rest")
+    if mar_val > 0.62:
+        alerts.append("Yawning detected — take a quick breath")
+
+    return {"person_present": True, "metrics": metrics, "alerts": alerts}
 
 
 @app.post("/calibrate")
 def calibrate():
-    if state["last_angle"] > 0:
-        state["calibrated_angle"] = state["last_angle"]
-    return {"status": "calibrated", "baseline_angle": round(state["calibrated_angle"], 1)}
+    m = state["last_metrics"]
+    state["baseline_neck"] = m.get("neck_angle", 12.0)
+    state["baseline_tilt"] = m.get("shoulder_tilt", 0.0)
+    state["baseline_face_w"] = m.get("face_width", 0.24)
+    return {
+        "status": "calibrated",
+        "baseline": {
+            "neck_angle": state["baseline_neck"],
+            "shoulder_tilt": state["baseline_tilt"],
+            "face_width": state["baseline_face_w"],
+        },
+    }
 
 
 @app.post("/reset")
 def reset():
-    state["total_slouches"] = 0
-    state["total_drowsy"] = 0
-    state["total_distracted"] = 0
-    state["bend_timestamps"].clear()
-    state["is_slouching"] = False
-    state["focus_score"] = 100
+    state["baseline_neck"] = 12.0
+    state["baseline_tilt"] = 0.0
+    state["baseline_face_w"] = 0.24
     return {"status": "reset"}
 
 
-@app.post("/analyze")
-def analyze(req: FrameRequest):
+@app.post("/coach")
+async def ask_coach(request: Request):
+    data = await request.json()
+    user_message = data.get("message", "")
+    stats = data.get("stats", {})
+    language = data.get("language", "english")
+
+    lang_rules = {
+        "english": "Reply in natural, clear English.",
+        "roman_urdu": (
+            "Reply in friendly Roman Urdu (Urdu written in English alphabet, "
+            "e.g. 'Aap ka focus score acha hai, bas neck seedhi rakhein.')."
+        ),
+        "urdu": "Reply in clear Urdu script (اردو).",
+    }
+    lang_instruction = lang_rules.get(language, lang_rules["english"])
+
+    system_prompt = (
+        "You are Coco, a cute, smart, friendly voice assistant for students and developers inside PostureAI. "
+        f"{lang_instruction} "
+        "You do two things seamlessly: "
+        "1) Give ergonomic, posture, and focus coaching using the user's live session stats when relevant. "
+        "2) Answer any general study, coding, tech, or search question directly so the user doesn't have to switch apps. "
+        "Keep answers concise (2 to 4 short sentences) because they will be read aloud by voice."
+    )
+
+    user_prompt = f"Live posture stats (use only if relevant): {stats}\nUser asks: {user_message}"
+
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return {"reply": "GROQ_API_KEY is missing on the server. Add it in Render Environment Variables."}
+
     try:
-        frame = decode_base64_image(req.image)
-        if frame is None:
-            return {
-                "status": "INVALID FRAME",
-                "alert_type": "none",
-                "voice_msg": "",
-                "popup_msg": "",
-                "neck_angle": 0.0,
-                "ear": 0.0,
-                "bends_1min": 0,
-                "total_slouches": state["total_slouches"],
-                "total_drowsy": state["total_drowsy"],
-                "total_distracted": state["total_distracted"],
-                "focus_score": state["focus_score"],
-                "keypoints": {},
-            }
-
-        h, w, _ = frame.shape
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-        pose_res = pose.process(rgb)
-        face_res = face_mesh.process(rgb)
-
-        now = time.time()
-        while state["bend_timestamps"] and now - state["bend_timestamps"][0] > 60:
-            state["bend_timestamps"].popleft()
-
-        neck_angle = 0.0
-        ear = 0.0
-        keypoints = {}
-        status = "GOOD POSTURE • STAY FOCUSED"
-        alert_type = "none"
-        voice_msg = ""
-        popup_msg = ""
-
-        # Pose check
-        if pose_res.pose_landmarks:
-            lm = pose_res.pose_landmarks.landmark
-            l_sh = (lm[mp_pose.PoseLandmark.LEFT_SHOULDER].x * w, lm[mp_pose.PoseLandmark.LEFT_SHOULDER].y * h)
-            r_sh = (lm[mp_pose.PoseLandmark.RIGHT_SHOULDER].x * w, lm[mp_pose.PoseLandmark.RIGHT_SHOULDER].y * h)
-            l_ear = (lm[mp_pose.PoseLandmark.LEFT_EAR].x * w, lm[mp_pose.PoseLandmark.LEFT_EAR].y * h)
-            r_ear = (lm[mp_pose.PoseLandmark.RIGHT_EAR].x * w, lm[mp_pose.PoseLandmark.RIGHT_EAR].y * h)
-
-            mid_sh = ((l_sh[0] + r_sh[0]) / 2.0, (l_sh[1] + r_sh[1]) / 2.0)
-            mid_ear = ((l_ear[0] + r_ear[0]) / 2.0, (l_ear[1] + r_ear[1]) / 2.0)
-
-            dx = mid_ear[0] - mid_sh[0]
-            dy = mid_sh[1] - mid_ear[1]
-            neck_angle = abs(math.degrees(math.atan2(dx, max(dy, 1.0))))
-            state["last_angle"] = neck_angle
-
-            keypoints = {
-                "l_sh": [int(l_sh[0]), int(l_sh[1])],
-                "r_sh": [int(r_sh[0]), int(r_sh[1])],
-                "mid_sh": [int(mid_sh[0]), int(mid_sh[1])],
-                "mid_ear": [int(mid_ear[0]), int(mid_ear[1])],
-            }
-
-            if neck_angle > state["calibrated_angle"] + 14.0:
-                if not state["is_slouching"]:
-                    state["is_slouching"] = True
-                    state["total_slouches"] += 1
-                    state["bend_timestamps"].append(now)
-                    state["focus_score"] = max(0, state["focus_score"] - 3)
-                status = "⚠️ POSTURE ALERT: SIT STRAIGHT!"
-                alert_type = "posture"
-                voice_msg = "Please sit straight and align your back."
-                popup_msg = "Apka posture kharab hai! Please sit straight."
-                if req.silent_mode:
-                    send_windows_notification("PostureAI Alert", popup_msg)
-            else:
-                state["is_slouching"] = False
-        else:
-            status = "PAUSED • NO PERSON DETECTED"
-
-        # Eye Aspect Ratio (Drowsiness) check
-        if face_res.multi_face_landmarks:
-            f_lm = face_res.multi_face_landmarks[0].landmark
-            l_ear_val = calc_ear(f_lm, LEFT_EYE, w, h)
-            r_ear_val = calc_ear(f_lm, RIGHT_EYE, w, h)
-            ear = (l_ear_val + r_ear_val) / 2.0
-
-            if ear < 0.19 and alert_type == "none":
-                state["total_drowsy"] += 1
-                state["focus_score"] = max(0, state["focus_score"] - 2)
-                status = "😴 DROWSINESS ALERT: WAKE UP!"
-                alert_type = "drowsy"
-                voice_msg = "You look drowsy. Please take a quick stretch."
-                popup_msg = "Aap drowsy lag rahe hain! Take a short break."
-
-        return {
-            "status": status,
-            "alert_type": alert_type,
-            "voice_msg": voice_msg,
-            "popup_msg": popup_msg,
-            "neck_angle": round(neck_angle, 1),
-            "ear": round(ear, 2),
-            "bends_1min": len(state["bend_timestamps"]),
-            "total_slouches": state["total_slouches"],
-            "total_drowsy": state["total_drowsy"],
-            "total_distracted": state["total_distracted"],
-            "focus_score": state["focus_score"],
-            "keypoints": keypoints,
-        }
+        async with httpx.AsyncClient(timeout=20) as client:
+            res = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": "llama-3.1-8b-instant",
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "max_tokens": 220,
+                    "temperature": 0.6,
+                },
+            )
+            res.raise_for_status()
+            reply = res.json()["choices"][0]["message"]["content"]
+            return {"reply": reply}
     except Exception as e:
-        return {
-            "status": f"BACKEND ERROR: {str(e)}",
-            "alert_type": "none",
-            "voice_msg": "",
-            "popup_msg": "",
-            "neck_angle": 0.0,
-            "ear": 0.0,
-            "bends_1min": 0,
-            "total_slouches": state["total_slouches"],
-            "total_drowsy": state["total_drowsy"],
-            "total_distracted": state["total_distracted"],
-            "focus_score": state["focus_score"],
-            "keypoints": {},
-        }
+        return {"reply": f"Coach error: {str(e)}"}
