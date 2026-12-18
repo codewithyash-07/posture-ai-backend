@@ -82,7 +82,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini 2.5 Flash)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini 4 Hydrogen)"}
 
 
 @app.post("/analyze")
@@ -205,33 +205,38 @@ async def ask_coach(request: Request):
     }
     lang_instruction = lang_rules.get(language, lang_rules["english"])
 
-    system_prompt = (
+    prompt = (
         "You are Coco, a cute, smart, friendly voice assistant for students and developers inside PostureAI. "
         f"{lang_instruction} "
-        "You do two things seamlessly: "
-        "1) Give ergonomic, posture, and focus coaching using the user's live session stats when relevant. "
-        "2) Answer any general study, coding, tech, or search question directly so the user doesn't have to switch apps. "
-        "Keep answers concise (2 to 4 short sentences) because they will be read aloud by voice."
+        "You give ergonomic/posture/focus coaching using live stats when relevant, "
+        "and answer general study, coding, or tech questions directly. "
+        "Keep answers concise (2 to 4 short sentences) because they will be read aloud by voice.\n\n"
+        f"Live posture stats (use only if relevant): {stats}\n"
+        f"User asks: {user_message}"
     )
-
-    user_prompt = f"Live posture stats (use only if relevant): {stats}\nUser asks: {user_message}"
 
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         return {"reply": "GEMINI_API_KEY is missing on the server. Add it in Render Environment Variables."}
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
     payload = {
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-        "contents": [{"parts": [{"text": user_prompt}]}],
-        "generationConfig": {"maxOutputTokens": 220, "temperature": 0.6},
+        "model": "gemini-4-hydrogen",
+        "input": prompt,
     }
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            res = await client.post(url, json=payload)
+            res = await client.post(url, headers=headers, json=payload)
             res.raise_for_status()
-            reply = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+            body = res.json()
+            reply = body.get("output_text") or (
+                body["outputs"][-1]["text"] if body.get("outputs") else str(body)
+            )
             return {"reply": reply}
     except Exception as e:
         return {"reply": f"Coach error: {str(e)}"}
