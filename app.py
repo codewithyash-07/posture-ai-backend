@@ -51,7 +51,6 @@ state = {
     },
 }
 
-# ---------- Helper Math Functions ----------
 def decode_image(data_url: str):
     if "," in data_url:
         data_url = data_url.split(",", 1)[1]
@@ -59,10 +58,8 @@ def decode_image(data_url: str):
     np_arr = np.frombuffer(img_bytes, np.uint8)
     return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
-
 def dist(p1, p2):
     return math.hypot(p1.x - p2.x, p1.y - p2.y)
-
 
 def calc_ear(landmarks, indices):
     p1, p2, p3, p4, p5, p6 = [landmarks[i] for i in indices]
@@ -70,7 +67,6 @@ def calc_ear(landmarks, indices):
     v2 = dist(p3, p5)
     h = dist(p1, p4)
     return (v1 + v2) / (2.0 * h) if h > 1e-6 else 0.3
-
 
 def calc_mar(landmarks):
     top = landmarks[13]
@@ -80,12 +76,9 @@ def calc_mar(landmarks):
     h = dist(left, right)
     return dist(top, bottom) / h if h > 1e-6 else 0.1
 
-
-# ---------- Endpoints ----------
 @app.get("/")
 def health_check():
     return {"status": "ok", "service": "PostureAI Coco Backend (Groq Cloud)"}
-
 
 @app.post("/analyze")
 async def analyze(request: Request):
@@ -106,10 +99,8 @@ async def analyze(request: Request):
         return {"person_present": False, "metrics": {}, "alerts": []}
 
     lm = pose_res.pose_landmarks.landmark
-    l_sh = lm[11]
-    r_sh = lm[12]
-    l_ear = lm[7]
-    r_ear = lm[8]
+    l_sh, r_sh = lm[11], lm[12]
+    l_ear, r_ear = lm[7], lm[8]
 
     mid_sh_x = (l_sh.x + r_sh.x) / 2.0
     mid_sh_y = (l_sh.y + r_sh.y) / 2.0
@@ -160,11 +151,10 @@ async def analyze(request: Request):
         alerts.append("Too close to screen")
     if ear_val < 0.21:
         alerts.append("Eyes look drowsy — blink or rest")
-    if mar_val > 0.62:
+    if mar_val > 0.65:
         alerts.append("Yawning detected — take a quick breath")
 
     return {"person_present": True, "metrics": metrics, "alerts": alerts}
-
 
 @app.post("/calibrate")
 def calibrate():
@@ -181,14 +171,12 @@ def calibrate():
         },
     }
 
-
 @app.post("/reset")
 def reset():
     state["baseline_neck"] = 12.0
     state["baseline_tilt"] = 0.0
     state["baseline_face_w"] = 0.24
     return {"status": "reset"}
-
 
 @app.options("/coach")
 async def coach_options():
@@ -200,7 +188,6 @@ async def coach_options():
             "Access-Control-Allow-Headers": "*",
         },
     )
-
 
 @app.post("/coach")
 async def ask_coach(request: Request):
