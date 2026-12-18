@@ -21,19 +21,19 @@ app.add_middleware(
     expose_headers=["*"],
 )
 
-# ---------- MediaPipe Setup ----------
+# ---------- MediaPipe Setup (Low-RAM for Render Free Tier) ----------
 mp_pose = mp.solutions.pose
 mp_face_mesh = mp.solutions.face_mesh
 
 pose = mp_pose.Pose(
     static_image_mode=True,
-    model_complexity=1,
+    model_complexity=0,
     min_detection_confidence=0.5,
 )
 face_mesh = mp_face_mesh.FaceMesh(
     static_image_mode=True,
     max_num_faces=1,
-    refine_landmarks=True,
+    refine_landmarks=False,
     min_detection_confidence=0.5,
 )
 
@@ -84,7 +84,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Fast CORS Fix)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Low-RAM + Gemini 4 Hydrogen)"}
 
 
 @app.post("/analyze")
@@ -247,7 +247,7 @@ async def ask_coach(request: Request):
     }
 
     try:
-        timeout = httpx.Timeout(25.0, connect=10.0)
+        timeout = httpx.Timeout(55.0, connect=10.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
             res = await client.post(url, headers=headers, json=payload)
             if res.status_code != 200:
@@ -262,7 +262,7 @@ async def ask_coach(request: Request):
             return JSONResponse({"reply": reply}, headers={"Access-Control-Allow-Origin": "*"})
     except httpx.TimeoutException:
         return JSONResponse(
-            {"reply": "Coco timed out waiting for Gemini API. Try asking again in a second!"},
+            {"reply": "Gemini API took too long (>55s). Try a shorter question or check API status."},
             headers={"Access-Control-Allow-Origin": "*"},
         )
     except Exception as e:
