@@ -84,7 +84,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Auto-Fallback Ready)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini 3.8 Flash)"}
 
 
 @app.post("/analyze")
@@ -242,11 +242,11 @@ async def ask_coach(request: Request):
         "x-goog-api-key": api_key,
     }
 
-    # Try gemini-4-hydrogen first; auto-fallback if 503/high demand/timeout
-    models_to_try = ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-2.0-flash"]
+    # First try gemini-3.8-flash (latest, fast, no 503), fallback to gemini-4-hydrogen
+    models_to_try = ["gemini-3.8-flash", "gemini-4-hydrogen"]
     last_error = "All models failed"
 
-    timeout = httpx.Timeout(20.0, connect=8.0)
+    timeout = httpx.Timeout(25.0, connect=8.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         for model_name in models_to_try:
             payload = {
