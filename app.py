@@ -82,7 +82,7 @@ def calc_mar(landmarks):
 # ---------- Endpoints ----------
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini)"}
+    return {"status": "ok", "service": "PostureAI Coco Backend (Gemini 2.5 Flash)"}
 
 
 @app.post("/analyze")
@@ -220,7 +220,7 @@ async def ask_coach(request: Request):
     if not api_key:
         return {"reply": "GEMINI_API_KEY is missing on the server. Add it in Render Environment Variables."}
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"parts": [{"text": user_prompt}]}],
